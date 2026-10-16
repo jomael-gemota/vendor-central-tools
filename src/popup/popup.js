@@ -1,0 +1,221 @@
+const $ = (id) => document.getElementById(id);
+
+const DEFAULTS = {
+  folder: 'VendorCentral Agreements',
+  datedSubfolder: true,
+  delayMs: 800,
+  customSelector: '',
+  customOnly: false,
+  allPages: false,
+};
+
+const state = { tab: null, items: [], selected: new Set() };
+
+function showError(message) {
+  const el = $('error');
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function friendlyError(message) {
+  if (/Cannot access|cannot be scripted|chrome:\/\/|extensions gallery/i.test(message)) {
+    return 'Chrome does not allow extensions on this page. Open Vendor Central in a normal tab and try again.';
+  }
+  return message;
+}
+
+async function loadOptions() {
+  const { options } = await chrome.storage.local.get('options');
+  const o = { ...DEFAULTS, ...(options || {}) };
+  $('opt-folder').value = o.folder;
+  $('opt-dated').checked = o.datedSubfolder;
+  $('opt-delay').value = o.delayMs;
+  $('opt-selector').value = o.customSelector;
+  $('opt-custom-only').checked = o.customOnly;
+  $('opt-all-pages').checked = o.allPages;
+  if (o.customSelector || o.allPages) $('options').open = true;
+}
+
+function readOptions() {
+  return {
+    folder: $('opt-folder').value.trim() || DEFAULTS.folder,
+    datedSubfolder: $('opt-dated').checked,
+    delayMs: Math.max(0, Number($('opt-delay').value) || 0),
+    customSelector: $('opt-selector').value.trim(),
+    customOnly: $('opt-custom-only').checked,
+    allPages: $('opt-all-pages').checked,
+  };
+}
+
+async function saveOptions() {
+  await chrome.storage.local.set({ options: readOptions() });
+  updateDownloadButton();
+}
+
+function send(message) {
+  return chrome.runtime.sendMessage(message);
+}
+
+function updateDownloadButton(running = false) {
+  const btn = $('download');
+  const allPages = $('opt-all-pages').checked;
+  const n = state.selected.size;
+  btn.disabled = running || n === 0;
+  btn.textContent = running
+    ? 'Download in progress…'
+    : allPages
+      ? `Download ${n} + all following pages`
+      : `Download ${n} selected`;
+  $('count-label').textContent = `${state.items.length} found · ${n} selected`;
+  $('select-all').checked = n > 0 && n === state.items.length;
+  $('select-all').indeterminate = n > 0 && n < state.items.length;
+}
+
+function renderItems() {
+  const list = $('item-list');
+  list.replaceChildren();
+  $('results').hidden = false;
+  $('empty').hidden = state.items.length > 0;
+  $('copy-links').hidden = !state.items.some((i) => i.url);
+
+  for (const item of state.items) {
+    const li = document.createElement('li');
+    li.className = 'item';
+
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = state.selected.has(item.id);
+    box.id = `chk-${item.id}`;
+    box.addEventListener('change', () => {
+      if (box.checked) state.selected.add(item.id);
+      else state.selected.delete(item.id);
+      updateDownloadButton();
+    });
+
+    const body = document.createElement('label');
+    body.className = 'item-body';
+    body.htmlFor = box.id;
+
+    const name = document.createElement('div');
+    name.className = 'item-name';
+    name.textContent = item.name;
+
+    const meta = document.createElement('div');
+    meta.className = 'item-meta';
+    const badge = document.createElement('span');
+    badge.className = `badge ${item.kind}`;
+    badge.textContent = item.kind === 'link' ? 'PDF link' : 'Button';
+    const detail = document.createElement('span');
+    detail.textContent = item.url || item.label || item.context;
+    detail.title = item.url || item.context || '';
+    meta.append(badge, detail);
+
+    body.append(name, meta);
+    li.append(box, body);
+    list.append(li);
+  }
+  updateDownloadButton();
+}
+
+async function scan() {
+  showError('');
+  const btn = $('scan');
+  btn.disabled = true;
+  btn.classList.add('loading');
+  btn.textContent = 'Scanning…';
+  try {
+    await saveOptions();
+    const res = await send({ type: 'scan', tabId: state.tab.id, options: readOptions() });
+    if (!res || !res.ok) throw new Error((res && res.error) || 'Scan failed');
+    state.items = res.items;
+    state.selected = new Set(res.items.map((i) => i.id));
+    renderItems();
+  } catch (err) {
+    showError(friendlyError(err.message));
+  } finally {
+    btn.disabled = false;
+    btn.classList.remove('loading');
+    btn.textContent = state.items.length ? 'Rescan page' : 'Scan this page';
+  }
+}
+
+async function download() {
+  showError('');
+  const items = state.items.filter((i) => state.selected.has(i.id));
+  await saveOptions();
+  const res = await send({ type: 'download', tabId: state.tab.id, items, options: readOptions() });
+  if (!res || !res.ok) showError((res && res.error) || 'Could not start downloads');
+}
+
+function renderRun(run) {
+  const panel = $('progress');
+  if (!run) {
+    panel.hidden = true;
+    updateDownloadButton(false);
+    return;
+  }
+  panel.hidden = false;
+  const running = run.status === 'running';
+  const titles = {
+    running: run.page > 1 ? `Downloading… (page ${run.page})` : 'Downloading…',
+    finished: run.failed ? 'Finished with some failures' : 'All done',
+    cancelled: 'Cancelled',
+    error: 'Stopped with an error',
+  };
+  $('progress-title').textContent = titles[run.status] || run.status;
+  const processed = (run.done || 0) + (run.failed || 0);
+  $('progress-count').textContent = `${run.done || 0} saved${run.failed ? ` · ${run.failed} failed` : ''} / ${run.total || 0}`;
+  $('bar-fill').style.width = run.total ? `${Math.round((processed / run.total) * 100)}%` : running ? '5%' : '100%';
+  $('progress-folder').textContent = run.folder ? `Saving to Downloads/${run.folder}` : '';
+  $('cancel').hidden = !running;
+  $('clear').hidden = running;
+
+  const log = $('log');
+  log.replaceChildren(
+    ...(run.log || []).slice(-50).map((entry) => {
+      const li = document.createElement('li');
+      li.textContent = entry.message;
+      if (entry.level === 'error') li.className = 'error';
+      return li;
+    }),
+  );
+  log.scrollTop = log.scrollHeight;
+  if (run.status === 'error' && run.error) showError(run.error);
+  updateDownloadButton(running);
+}
+
+async function init() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  state.tab = tab;
+  const isVendorCentral = /^https:\/\/vendorcentral\.amazon\./i.test(tab?.url || '');
+  $('site-warning').hidden = isVendorCentral || !tab?.url;
+
+  await loadOptions();
+  const { run } = await chrome.storage.session.get('run');
+  renderRun(run);
+
+  $('scan').addEventListener('click', scan);
+  $('download').addEventListener('click', download);
+  $('cancel').addEventListener('click', () => send({ type: 'cancel' }));
+  $('clear').addEventListener('click', () => send({ type: 'clear' }).then(() => showError('')));
+  $('select-all').addEventListener('change', (e) => {
+    state.selected = e.target.checked ? new Set(state.items.map((i) => i.id)) : new Set();
+    renderItems();
+  });
+  $('copy-links').addEventListener('click', async () => {
+    const urls = state.items.filter((i) => state.selected.has(i.id) && i.url).map((i) => i.url);
+    await navigator.clipboard.writeText(urls.join('\n'));
+    $('copy-links').textContent = `Copied ${urls.length}`;
+    setTimeout(() => ($('copy-links').textContent = 'Copy links'), 1500);
+  });
+  for (const id of ['opt-folder', 'opt-dated', 'opt-delay', 'opt-selector', 'opt-custom-only', 'opt-all-pages']) {
+    $(id).addEventListener('change', saveOptions);
+  }
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'session' && changes.run) renderRun(changes.run.newValue);
+  });
+
+  if (isVendorCentral) scan();
+}
+
+init().catch((err) => showError(friendlyError(err.message)));

@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Agreement PDF Extractor</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div class="brand">
+        <span class="logo" aria-hidden="true">PDF</span>
+        <div>
+          <h1>Agreement PDF Extractor</h1>
+          <p class="subtitle">Vendor Central</p>
+        </div>
+      </div>
+    </header>
+
+    <div id="site-warning" class="notice warn" hidden>
+      This tab isn't a Vendor Central page. Open
+      <strong>vendorcentral.amazon.com/vcnext/finance</strong>, sign in, then scan. You can still scan
+      this page anyway.
+    </div>
+
+    <section class="card">
+      <p class="hint">
+        Open the Agreements list and make sure the rows are visible, then scan.
+      </p>
+      <button id="scan" class="btn primary" type="button">Scan this page</button>
+    </section>
+
+    <section id="results" class="card" hidden>
+      <div class="results-head">
+        <label class="check">
+          <input id="select-all" type="checkbox" checked />
+          <span id="count-label">0 found</span>
+        </label>
+        <button id="copy-links" class="btn ghost small" type="button" title="Copy detected PDF links">
+          Copy links
+        </button>
+      </div>
+      <ul id="item-list" class="item-list"></ul>
+      <div id="empty" class="empty" hidden>
+        <strong>No agreements detected.</strong>
+        <span>
+          Make sure the agreement list has finished loading. If the PDFs are behind a specific
+          link or button, set a custom CSS selector under Options and scan again.
+        </span>
+      </div>
+    </section>
+
+    <details class="card options" id="options">
+      <summary>Options</summary>
+      <label class="field">
+        <span>Download folder (inside your Downloads folder)</span>
+        <input id="opt-folder" type="text" placeholder="VendorCentral Agreements" />
+      </label>
+      <label class="check">
+        <input id="opt-dated" type="checkbox" />
+        <span>Put files in a dated subfolder (YYYY-MM-DD)</span>
+      </label>
+      <label class="check">
+        <input id="opt-all-pages" type="checkbox" />
+        <span>Go through every page of the list (clicks "Next" and downloads everything found)</span>
+      </label>
+      <label class="field">
+        <span>Delay between downloads (ms)</span>
+        <input id="opt-delay" type="number" min="0" step="100" />
+      </label>
+      <label class="field">
+        <span>Custom CSS selector (optional)</span>
+        <input id="opt-selector" type="text" placeholder='e.g. kat-link[label="Download"]' spellcheck="false" />
+      </label>
+      <label class="check">
+        <input id="opt-custom-only" type="checkbox" />
+        <span>Only use the custom selector (skip auto-detection)</span>
+      </label>
+    </details>
+
+    <section id="progress" class="card" hidden>
+      <div class="progress-head">
+        <strong id="progress-title">Downloading…</strong>
+        <span id="progress-count"></span>
+      </div>
+      <div class="bar"><div id="bar-fill" class="bar-fill"></div></div>
+      <p id="progress-folder" class="muted"></p>
+      <ol id="log" class="log"></ol>
+      <div class="row">
+        <button id="cancel" class="btn ghost" type="button">Cancel</button>
+        <button id="clear" class="btn ghost" type="button" hidden>Dismiss</button>
+      </div>
+    </section>
+
+    <div id="error" class="notice error" role="alert" hidden></div>
+
+    <footer class="footer">
+      <button id="download" class="btn primary wide" type="button" disabled>Download selected</button>
+    </footer>
+
+    <script src="popup.js" type="module"></script>
+  </body>
+</html>
