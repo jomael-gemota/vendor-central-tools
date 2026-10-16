@@ -6,7 +6,14 @@
   const AGREEMENT_LABEL = /\b(agreements?|contracts?|view (?:agreement|contract|document|pdf))\b/i;
   const EXCLUDED_LABEL = /\b(csv|xlsx?|excel|spreadsheet|template)\b/i;
   const GENERIC_LABEL = /^(download|download pdf|pdf|view|view pdf|open|link|agreement|contract|details|file|document)$/i;
-  const NEXT_LABEL = /^(next|next page|›|»|>|→)$/i;
+  const NEXT_LABEL = /^(?:next(?: page)?\s*[→›»>]?|›|»|>|→)$/i;
+  const PRINT_LABEL = /^print\b/i;
+  const CLOSE_LABEL = /^(close|×|✕|✖|x|done|ok|cancel)$/i;
+  const MODAL_SELECTOR =
+    '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open], kat-modal[visible], ' +
+    '.a-popover-modal, .a-popover, .a-modal-scroller, .modal, [class*="modal" i], [class*="dialog" i]';
+  const CONTROL_SELECTOR =
+    'button, a, input[type="button"], input[type="submit"], [role="button"], kat-button, .a-button, .a-button-text';
 
   const LINK_SELECTOR = 'a[href], kat-link[href], area[href]';
   const BUTTON_SELECTOR = 'button, [role="button"], kat-button, input[type="button"], input[type="submit"]';
@@ -221,6 +228,11 @@
       if (options.customOnly) return { items, url: location.href, title: document.title };
     }
 
+    if (!custom) {
+      const rows = scanAgreementTable();
+      if (rows.length) return { items: rows, url: location.href, title: document.title, mode: 'print' };
+    }
+
     for (const el of deepQueryAll(document, `${LINK_SELECTOR}, ${BUTTON_SELECTOR}, ${EMBED_SELECTOR}`)) {
       if (seenEls.has(el) || isInsideOwnControl(el, seenEls)) continue;
       let item;
@@ -234,6 +246,162 @@
       if (!item.name) item.name = `agreement-${i + 1}`;
     });
     return { items, url: location.href, title: document.title };
+  }
+
+  function cellsOf(row) {
+    return [...row.children].filter((c) => c.matches('td, th, [role="cell"], [role="gridcell"], [role="columnheader"]'));
+  }
+
+  function headerTexts(table) {
+    let cells = [...table.querySelectorAll('thead th, thead td, [role="columnheader"]')];
+    if (!cells.length) {
+      const first = table.querySelector('tr, [role="row"]');
+      cells = first ? cellsOf(first) : [];
+    }
+    return cells.map(deepText);
+  }
+
+  // The Agreements table: a "Title" column whose links open the agreement in a
+  // modal, and an "Agreement ID" column used for file names.
+  function scanAgreementTable({ register = true } = {}) {
+    for (const table of deepQueryAll(document, 'table, [role="table"], [role="grid"]')) {
+      const headers = headerTexts(table);
+      const titleIdx = headers.findIndex((h) => /^(agreement\s+)?(title|name)$/i.test(h));
+      const idIdx = headers.findIndex((h) => /agreement\s*(id|number|no\.?|#)/i.test(h) && !/related/i.test(h));
+      if (titleIdx < 0 || idIdx < 0) continue;
+
+      const items = [];
+      const rows = [...table.querySelectorAll('tr, [role="row"]')].filter(
+        (r) => closestDeep(r.parentElement, 'table, [role="table"], [role="grid"]') === table &&
+          r.querySelector('td, [role="cell"], [role="gridcell"]'),
+      );
+      for (const row of rows) {
+        const cells = cellsOf(row);
+        const titleCell = cells[titleIdx];
+        if (!titleCell) continue;
+        const link = deepQueryAll(titleCell, 'a, [role="link"], kat-link, button, [role="button"]')[0];
+        if (!link) continue;
+        const title = deepText(titleCell);
+        const agreementId = deepText(cells[idIdx]);
+        const id = register ? `vcae-${nextId++}` : '';
+        if (register) registry.set(id, link);
+        const context = cells
+          .map((c, i) => (i === titleIdx || i === idIdx ? '' : deepText(c)))
+          .filter(Boolean)
+          .join(' · ')
+          .slice(0, 200);
+        items.push({
+          id,
+          kind: 'print',
+          url: null,
+          label: title.slice(0, 160),
+          name: [agreementId, title].filter(Boolean).join(' - ') || `agreement-${items.length + 1}`,
+          agreementId,
+          context,
+          source: 'agreement-table',
+        });
+      }
+      if (items.length) return items;
+    }
+    return [];
+  }
+
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.getAttribute('aria-hidden') === 'true') return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function activate(el) {
+    el.scrollIntoView({ block: 'center' });
+    const aui = el.closest && el.closest('.a-button');
+    const target =
+      (aui && aui.querySelector('input.a-button-input, button, a')) ||
+      (el.shadowRoot && el.shadowRoot.querySelector('button, a')) ||
+      el;
+    target.click();
+  }
+
+  function findControl(root, test) {
+    return deepQueryAll(root, CONTROL_SELECTOR).find((el) => isVisible(el) && !isDisabled(el) && test(el)) || null;
+  }
+
+  function findPrintControl(root) {
+    return findControl(root, (el) => PRINT_LABEL.test(labelOf(el)));
+  }
+
+  function openModals() {
+    return deepQueryAll(document, MODAL_SELECTOR).filter((el) => {
+      if (!isVisible(el)) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 80 && rect.height > 60;
+    });
+  }
+
+  function currentModal() {
+    let best = null;
+    for (const modal of openModals()) {
+      if (!findPrintControl(modal)) continue;
+      const rect = modal.getBoundingClientRect();
+      const area = rect.width * rect.height;
+      if (!best || area < best.area) best = { modal, area };
+    }
+    return best ? best.modal : null;
+  }
+
+  function modalState() {
+    const modal = currentModal();
+    if (modal) {
+      const text = deepText(modal);
+      return { open: true, inModal: true, hasPrint: true, size: text.length, signature: text.slice(0, 4000) };
+    }
+    const anyOpen = openModals().length > 0;
+    const pagePrint = !anyOpen && findPrintControl(document);
+    return { open: anyOpen, inModal: false, hasPrint: Boolean(pagePrint), size: 0, signature: '' };
+  }
+
+  function clickPrint() {
+    const control = findPrintControl(currentModal() || document);
+    if (!control) return { ok: false, error: 'Could not find the Print button in the agreement window.' };
+    activate(control);
+    return { ok: true, label: labelOf(control) };
+  }
+
+  function printTarget() {
+    const control = findPrintControl(currentModal() || document);
+    if (!control) return { ok: false, error: 'Could not find the Print button in the agreement window.' };
+    const aui = control.closest && control.closest('.a-button');
+    const target = aui || control;
+    target.scrollIntoView({ block: 'center' });
+    const rect = target.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    const hit = document.elementFromPoint(x, y);
+    const reachable = Boolean(hit && (target.contains(hit) || hit.contains(target) || (aui && aui.contains(hit))));
+    return { ok: true, x, y, reachable };
+  }
+
+  function closeModal() {
+    const modal = currentModal() || openModals().pop();
+    if (!modal) return { ok: true, method: 'none' };
+    const close = findControl(modal, (el) => {
+      const aria = clean(el.getAttribute('aria-label'));
+      const action = el.getAttribute('data-action') || '';
+      const cls = el.getAttribute('class') || '';
+      return /close/i.test(action) || /\b(a-button-close|close)\b/i.test(cls) || /^close\b/i.test(aria) || CLOSE_LABEL.test(labelOf(el));
+    });
+    if (close) {
+      activate(close);
+      return { ok: true, method: 'button' };
+    }
+    const target = document.activeElement || document.body;
+    for (const type of ['keydown', 'keyup']) {
+      target.dispatchEvent(new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+    }
+    return { ok: true, method: 'escape' };
   }
 
   function clickItem(id) {
@@ -286,12 +454,24 @@
     const links = deepQueryAll(document, LINK_SELECTOR)
       .map((el) => el.getAttribute('href'))
       .join('|');
-    return { signature: `${links}#${rows.join('\n')}`, rows: rows.length };
+    const agreements = scanAgreementTable({ register: false }).length;
+    return { signature: `${links}#${rows.join('\n')}`, rows: rows.length, agreements };
   }
 
   function signature() {
     return pageState().signature;
   }
 
-  globalThis.__vcAgreementExtractor = { scan, clickItem, goNextPage, signature, pageState, deepQueryAll };
+  globalThis.__vcAgreementExtractor = {
+    scan,
+    clickItem,
+    goNextPage,
+    signature,
+    pageState,
+    modalState,
+    clickPrint,
+    printTarget,
+    closeModal,
+    deepQueryAll,
+  };
 })();

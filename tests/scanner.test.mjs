@@ -16,7 +16,16 @@ function inject(window) {
   window.eval(scannerSource);
   const api = window.__vcAgreementExtractor;
   const plain = (fn) => (...args) => JSON.parse(JSON.stringify(fn(...args)));
-  return { raw: api, scan: plain(api.scan), clickItem: plain(api.clickItem), goNextPage: plain(api.goNextPage) };
+  return {
+    raw: api,
+    scan: plain(api.scan),
+    clickItem: plain(api.clickItem),
+    goNextPage: plain(api.goNextPage),
+    modalState: plain(api.modalState),
+    clickPrint: plain(api.clickPrint),
+    closeModal: plain(api.closeModal),
+    pageState: plain(api.pageState),
+  };
 }
 
 function addShadowLink(window, parent, href, label) {
@@ -122,6 +131,81 @@ test('does not repeat a label that appears in both attributes and text', () => {
   const [item] = inject(window).scan().items;
   assert.equal(item.label, 'Download');
   assert.equal(item.name, 'AGR-7');
+});
+
+const AGREEMENTS = `
+  <a href="/vcnext/finance#agreements">Agreements</a>
+  <table>
+    <thead><tr><th>Title</th><th>Agreement ID</th><th>Related Agreement ID</th><th>Effective date</th><th>Status</th></tr></thead>
+    <tbody>
+      <tr><td><a href="#" class="a-link-normal">Halloween US Kitchen LENK9 USD</a></td><td>114968885</td><td></td><td>Oct 17, 2026</td><td>Accepted</td></tr>
+      <tr><td><a href="#" class="a-link-normal">PBDD Batch 2 US Kitchen</a></td><td>114490565</td><td>114968885</td><td>Oct 6, 2026</td><td>Accepted</td></tr>
+      <tr><td colspan="5">Loading…</td></tr>
+    </tbody>
+  </table>
+  <div id="modal" class="a-modal-scroller" hidden>
+    <div class="a-popover-modal" role="dialog">
+      <button class="a-button-close" data-action="a-popover-close" aria-label="Close">×</button>
+      <div>Agreement body</div>
+      <span class="a-button"><span class="a-button-inner"><input class="a-button-input" type="submit" id="print-input"><span class="a-button-text">Print</span></span></span>
+    </div>
+  </div>`;
+
+function withLayout(window) {
+  window.Element.prototype.getBoundingClientRect = function rect() {
+    const hidden = this.closest('[hidden]');
+    const size = hidden ? 0 : 200;
+    return { left: 0, top: 0, width: size, height: size, right: size, bottom: size, x: 0, y: 0 };
+  };
+  return window;
+}
+
+test('turns the Agreements table into one print item per row, named by ID and title', () => {
+  const window = load(AGREEMENTS);
+  const { items, mode } = inject(window).scan();
+  assert.equal(mode, 'print');
+  assert.deepEqual(
+    items.map((i) => [i.kind, i.name, i.agreementId]),
+    [
+      ['print', '114968885 - Halloween US Kitchen LENK9 USD', '114968885'],
+      ['print', '114490565 - PBDD Batch 2 US Kitchen', '114490565'],
+    ],
+  );
+  assert.match(items[1].context, /Oct 6, 2026/);
+});
+
+test('finds the Print button in the open agreement window and closes it', () => {
+  const window = withLayout(load(AGREEMENTS));
+  const api = inject(window);
+  const modal = window.document.getElementById('modal');
+  assert.equal(api.modalState().inModal, false);
+
+  modal.hidden = false;
+  const state = api.modalState();
+  assert.equal(state.inModal, true);
+  assert.equal(state.hasPrint, true);
+
+  let printed = 0;
+  window.document.getElementById('print-input').addEventListener('click', () => printed++);
+  assert.equal(api.clickPrint().ok, true);
+  assert.equal(printed, 1);
+
+  window.document.querySelector('.a-button-close').addEventListener('click', () => (modal.hidden = true));
+  assert.equal(api.closeModal().method, 'button');
+  assert.equal(api.modalState().inModal, false);
+});
+
+test('recognises Amazon-style "Next →" pagination and stops when it is disabled', () => {
+  const pager = (last) => `<ul class="a-pagination"><li class="a-selected">1</li>
+    ${last ? '<li class="a-disabled a-last">Next<span class="a-letter-space"></span>→</li>' : '<li class="a-last"><a href="#" id="n">Next<span class="a-letter-space"></span>→</a></li>'}</ul>`;
+  const api = inject(load(pager(false)));
+  assert.equal(api.goNextPage().ok, true);
+  assert.equal(inject(load(pager(true))).goNextPage().ok, false);
+});
+
+test('page state counts agreement rows without registering them', () => {
+  const api = inject(load(AGREEMENTS));
+  assert.equal(api.pageState().agreements, 2);
 });
 
 test('injecting twice keeps a single instance', () => {
