@@ -2,150 +2,229 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>Finance - Agreements | Vendor Central (mock)</title>
+    <title>Agreements | Vendor Central (mock)</title>
     <style>
-      body { font: 14px system-ui, sans-serif; margin: 0; background: #f2f3f3; color: #16191f; }
-      header { background: #232f3e; color: #fff; padding: 12px 24px; }
-      nav a { color: #fff; margin-right: 16px; }
-      main { padding: 24px; }
-      table { border-collapse: collapse; width: 100%; background: #fff; }
-      th, td { border-bottom: 1px solid #ddd; padding: 10px; text-align: left; }
-      .pager { margin-top: 16px; display: flex; gap: 8px; align-items: center; }
-      .banner { background: #fff7e6; padding: 8px 12px; margin-bottom: 12px; }
+      body { font: 13px Arial, sans-serif; margin: 0; color: #111; background: #fff; }
+      header { background: #232f3e; color: #fff; padding: 10px 24px; }
+      header a { color: #fff; margin-right: 16px; text-decoration: none; }
+      main { padding: 16px 64px; }
+      .banner { background: #fff7e6; padding: 6px 10px; margin-bottom: 12px; font-size: 12px; }
+      .toolbar { display: flex; justify-content: space-between; border-bottom: 1px solid #ddd; padding-bottom: 8px; }
+      .a-tab-heading { display: inline-block; padding: 10px 18px; cursor: pointer; }
+      .a-tab-heading.a-active { border-bottom: 2px solid #e77600; font-weight: bold; }
+      table { border-collapse: collapse; width: 100%; margin-top: 8px; border: 1px solid #ddd; }
+      th { font-weight: bold; vertical-align: top; padding: 10px 8px; text-align: center; }
+      td { border-top: 1px solid #ddd; padding: 12px 8px; vertical-align: top; }
+      .a-link-normal { color: #0066c0; text-decoration: none; }
+      .a-pagination { list-style: none; display: flex; gap: 4px; padding: 0; margin: 16px 0; justify-content: center; }
+      .a-pagination li { border: 1px solid #ddd; border-radius: 3px; }
+      .a-pagination li a, .a-pagination li.a-disabled { display: block; padding: 6px 12px; color: #111; text-decoration: none; }
+      .a-pagination li.a-selected { border-color: #e77600; font-weight: bold; }
+      .a-pagination li.a-disabled { color: #aaa; }
+      .a-modal-scroller { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); display: none; }
+      .a-modal-scroller.open { display: block; }
+      .a-popover-modal { background: #fff; width: 720px; margin: 60px auto; border-radius: 6px; box-shadow: 0 4px 20px #0006; }
+      .a-popover-header { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; background: #f0f2f2; border-bottom: 1px solid #ddd; }
+      .a-popover-inner { padding: 16px; max-height: 60vh; overflow: auto; }
+      .a-popover-footer { padding: 12px 16px; border-top: 1px solid #ddd; text-align: right; }
+      .a-button { position: relative; display: inline-block; border: 1px solid #adb1b8; border-radius: 3px; background: #f0f1f4; }
+      .a-button-inner { display: block; position: relative; padding: 0 14px; line-height: 29px; }
+      .a-button-input { position: absolute; inset: 0; opacity: 0.01; width: 100%; height: 100%; cursor: pointer; }
+      .a-button-close { border: 0; background: none; font-size: 20px; cursor: pointer; }
+      .spinner { color: #888; }
+      @media print {
+        body.printing-agreement > *:not(.a-modal-scroller) { display: none !important; }
+        body.printing-agreement .a-modal-scroller { position: static; background: none; display: block; }
+        body.printing-agreement .a-popover-modal { box-shadow: none; margin: 0; width: auto; }
+        body.printing-agreement .a-popover-inner { max-height: none; overflow: visible; }
+        body.printing-agreement .a-popover-footer, body.printing-agreement .a-button-close { display: none; }
+      }
     </style>
   </head>
   <body>
-    <header>
-      <nav aria-label="Main">
-        <a href="/vcnext/finance">Payments</a>
-        <a href="/vcnext/finance#agreements">Agreements</a>
-        <a href="/help">Help</a>
-      </nav>
-    </header>
+    <header><a href="/vcnext/finance">Payments</a><a href="/vcnext/finance#agreements">Agreements</a></header>
     <main>
       <div class="banner">Mock page for local testing of the extension. Not affiliated with Amazon.</div>
-      <h1>Agreements</h1>
-      <button id="export" type="button">Export to CSV</button>
+      <div class="toolbar">
+        <span id="total">7 total agreements</span>
+        <label>Sort by : <select><option>Effective date</option></select></label>
+      </div>
+      <div class="a-tabs">
+        <span class="a-tab-heading a-active">CoOp</span>
+        <span class="a-tab-heading">Purchasing terms</span>
+      </div>
       <table>
         <thead>
-          <tr><th>Agreement ID</th><th>Agreement title</th><th>Status</th><th>Start date</th><th>Action</th></tr>
+          <tr>
+            <th>Title</th><th>Agreement ID</th><th>Related Agreement ID</th><th>Effective date</th>
+            <th>Expiry date</th><th>Vendor code</th><th>Funding Type</th><th>Status</th>
+            <th>Est. auto-renewal date</th><th>Previously Signed</th>
+          </tr>
         </thead>
         <tbody id="rows"></tbody>
       </table>
-      <div class="pager">
-        <button id="prev" type="button" aria-label="Previous page">‹</button>
-        <span id="page-label"></span>
-        <button id="next" type="button" aria-label="Next page">›</button>
-      </div>
+      <ul class="a-pagination" id="pager"></ul>
     </main>
 
-    <script>
-      class KatLink extends HTMLElement {
-        connectedCallback() {
-          if (this.shadowRoot) return;
-          const root = this.attachShadow({ mode: 'open' });
-          const a = document.createElement('a');
-          a.href = this.getAttribute('href');
-          a.textContent = this.getAttribute('label') || 'Link';
-          root.append(a);
-        }
-      }
-      class KatButton extends HTMLElement {
-        connectedCallback() {
-          if (this.shadowRoot) return;
-          const root = this.attachShadow({ mode: 'open' });
-          const b = document.createElement('button');
-          b.textContent = this.getAttribute('label') || 'Button';
-          root.append(b);
-        }
-      }
-      customElements.define('kat-link', KatLink);
-      customElements.define('kat-button', KatButton);
+    <div class="a-modal-scroller" id="modal">
+      <div class="a-popover-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <div class="a-popover-header">
+          <h4 id="modal-title">Agreement</h4>
+          <button class="a-button-close" data-action="a-popover-close" aria-label="Close">×</button>
+        </div>
+        <div class="a-popover-inner" id="modal-body"></div>
+        <div class="a-popover-footer">
+          <span class="a-button" id="print-button" hidden>
+            <span class="a-button-inner">
+              <input class="a-button-input" type="submit" aria-labelledby="print-label" />
+              <span class="a-button-text" id="print-label">Print</span>
+            </span>
+          </span>
+        </div>
+      </div>
+    </div>
 
+    <script>
       const pages = [
         [
-          ['AGR-1001', 'Co-op Marketing Agreement 2026', 'Active', '2026-01-01', 'link'],
-          ['AGR-1002', 'Freight Allowance Terms', 'Active', '2026-02-15', 'kat-link'],
-          ['AGR-1003', 'Damage Allowance Agreement', 'Expired', '2025-03-01', 'button'],
+          ['Halloween US Kitchen FLEXIBLE_ASIN_BASED LENK9 2026-10-17 to 2026-10-29 USD', '114968885', 'Oct 17, 2026', 'Oct 29, 2026', 'LENK9', 'Vendor-Funded Sales Discount', 'window'],
+          ['PBDD Batch 2 US Kitchen FLEXIBLE_ASIN_BASED LENK9 2026-10-06 to 2026-10-07 USD', '114490565', 'Oct 6, 2026', 'Oct 7, 2026', 'LENK9', 'Vendor-Funded Sales Discount', 'popup'],
+          ['US Kitchen PBDD FLEXIBLE_ASIN_BASED LENK9 2026-09-26 to 2026-10-09 USD', '112613220', 'Sep 26, 2026', 'Oct 9, 2026', 'LENK9', 'Vendor-Funded Sales Discount', 'iframe'],
         ],
         [
-          ['AGR-1004', 'Price Protection Agreement', 'Active', '2026-04-10', 'kat-link'],
-          ['AGR-1005', 'Vendor Terms Amendment', 'Pending', '2026-06-01', 'link'],
-          ['AGR-1006', 'Marketing Development Funds', 'Active', '2026-07-01', 'blob'],
+          ['Vine B0HJC3HPCV 30 units; B0DJS5BXCF 17 units ... - 7936.4127 USD', '114409605', 'Sep 1, 2026', 'Sep 30, 2026', '0Q6RF', 'Straight Payment', 'window'],
+          ['Prime Day 2026 US Kitchen FLEXIBLE_ASIN_BASED LENK9 USD', '113002841', 'Jul 8, 2026', 'Jul 11, 2026', 'LENK9', 'Vendor-Funded Sales Discount', 'popup'],
+          ['Back to School US Kitchen LENK9 2026-08-01 to 2026-08-15 USD', '112998310', 'Aug 1, 2026', 'Aug 15, 2026', 'LENK9', 'Vendor-Funded Sales Discount', 'window'],
         ],
-        [
-          ['AGR-1007', 'Accrual Agreement Q3', 'Active', '2026-08-01', 'link'],
-          ['AGR-1008', 'Co-op Marketing Agreement 2026', 'Draft', '2026-09-01', 'blob'],
-        ],
+        [['Spring Clean US Kitchen LENK9 2026-03-01 to 2026-03-20 USD', '109876543', 'Mar 1, 2026', 'Mar 20, 2026', 'LENK9', 'Straight Payment', 'iframe']],
       ];
       let page = 0;
+      let current = null;
 
-      function triggerDownload(id) {
+      function agreementHtml(row) {
+        const [title, id, start, end, vendor, funding] = row;
+        return `
+          <h2 style="margin-top:0">${title}</h2>
+          <p><b>Agreement ID:</b> ${id} &nbsp; <b>Vendor code:</b> ${vendor}</p>
+          <p><b>Effective:</b> ${start} &nbsp; <b>Expires:</b> ${end} &nbsp; <b>Funding type:</b> ${funding}</p>
+          <h3>Terms</h3>
+          <p>Vendor agrees to fund the promotion described above for all eligible ASINs during the
+          agreement period. Amounts are invoiced against the vendor code listed.</p>
+          <p>This agreement was accepted electronically in Vendor Central.</p>`;
+      }
+
+      function printDocument(row) {
+        return `<!doctype html><html><head><title>${row[1]}</title>
+          <style>body{font:13px Arial;margin:24px} h2{color:#232f3e}</style></head>
+          <body>${agreementHtml(row)}</body></html>`;
+      }
+
+      function openAgreement(row) {
+        current = row;
+        document.getElementById('modal-title').textContent = `Agreement ${row[1]}`;
+        document.getElementById('modal-body').innerHTML = '<p class="spinner">Loading agreement…</p>';
+        document.getElementById('print-button').hidden = true;
+        document.getElementById('modal').classList.add('open');
         setTimeout(() => {
-          const a = document.createElement('a');
-          a.href = `/files/${id}.pdf`;
-          a.download = `${id}.pdf`;
-          document.body.append(a);
-          a.click();
-          a.remove();
-        }, 300);
+          document.getElementById('modal-body').innerHTML = agreementHtml(row);
+          document.getElementById('print-button').hidden = false;
+        }, 700);
       }
 
-      async function blobDownload(id) {
-        const res = await fetch(`/files/${id}.pdf`);
-        const url = URL.createObjectURL(await res.blob());
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${id}.pdf`;
-        document.body.append(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
+      function closeAgreement() {
+        document.getElementById('modal').classList.remove('open');
+        current = null;
       }
+
+      document.querySelector('.a-button-close').addEventListener('click', closeAgreement);
+      document.addEventListener('keydown', (e) => e.key === 'Escape' && closeAgreement());
+
+      document.querySelector('#print-button .a-button-input').addEventListener('click', (e) => {
+        e.preventDefault();
+        const mode = current[6];
+        if (mode === 'window') {
+          document.body.classList.add('printing-agreement');
+          window.print();
+          setTimeout(() => document.body.classList.remove('printing-agreement'), 1500);
+        } else if (mode === 'popup') {
+          const w = window.open('', '_blank', 'width=800,height=900');
+          if (!w) return alert('Popup blocked');
+          w.document.write(printDocument(current));
+          w.document.close();
+          w.focus();
+          w.print();
+          setTimeout(() => w.close(), 1500);
+        } else {
+          const frame = document.createElement('iframe');
+          frame.style.cssText = 'position:fixed;width:0;height:0;border:0';
+          document.body.append(frame);
+          frame.contentDocument.write(printDocument(current));
+          frame.contentDocument.close();
+          frame.contentWindow.print();
+          setTimeout(() => frame.remove(), 1500);
+        }
+      });
 
       function render() {
         const tbody = document.getElementById('rows');
         tbody.replaceChildren();
-        for (const [id, title, status, start, kind] of pages[page]) {
+        for (const row of pages[page]) {
+          const [title, id, start, end, vendor, funding] = row;
           const tr = document.createElement('tr');
-          for (const text of [id, title, status, start]) {
+          const cells = [null, id, '', start, end, vendor, funding, 'Accepted', 'NA', ''];
+          cells.forEach((text, i) => {
             const td = document.createElement('td');
-            td.textContent = text;
+            if (i === 0) {
+              const a = document.createElement('a');
+              a.href = '#';
+              a.className = 'a-link-normal';
+              a.textContent = title;
+              a.addEventListener('click', (e) => {
+                e.preventDefault();
+                openAgreement(row);
+              });
+              td.append(a);
+            } else {
+              td.textContent = text;
+            }
             tr.append(td);
-          }
-          const action = document.createElement('td');
-          if (kind === 'link') {
-            const a = document.createElement('a');
-            a.href = `/files/${id}.pdf`;
-            a.textContent = 'Download PDF';
-            action.append(a);
-          } else if (kind === 'kat-link') {
-            const k = document.createElement('kat-link');
-            k.setAttribute('href', `/api/agreements/${id}/document?format=pdf`);
-            k.setAttribute('label', 'View agreement');
-            action.append(k);
-          } else {
-            const k = document.createElement('kat-button');
-            k.setAttribute('label', 'Download');
-            k.addEventListener('click', () => (kind === 'blob' ? blobDownload(id) : triggerDownload(id)));
-            action.append(k);
-          }
-          tr.append(action);
+          });
           tbody.append(tr);
         }
-        document.getElementById('page-label').textContent = `Page ${page + 1} of ${pages.length}`;
-        document.getElementById('prev').disabled = page === 0;
-        document.getElementById('next').disabled = page === pages.length - 1;
+
+        const pager = document.getElementById('pager');
+        pager.replaceChildren();
+        const item = (label, cls, onClick) => {
+          const li = document.createElement('li');
+          li.className = cls;
+          if (onClick) {
+            const a = document.createElement('a');
+            a.href = '#';
+            a.innerHTML = label;
+            a.addEventListener('click', (e) => {
+              e.preventDefault();
+              onClick();
+            });
+            li.append(a);
+          } else {
+            li.innerHTML = label;
+          }
+          pager.append(li);
+        };
+        item('←<span class="a-letter-space"></span>Previous', page === 0 ? 'a-disabled' : 'a-normal', page === 0 ? null : () => go(page - 1));
+        pages.forEach((_, i) => item(String(i + 1), i === page ? 'a-selected' : 'a-normal', i === page ? null : () => go(i)));
+        const last = page === pages.length - 1;
+        item('Next<span class="a-letter-space"></span>→', last ? 'a-disabled a-last' : 'a-last', last ? null : () => go(page + 1));
       }
 
-      document.getElementById('next').addEventListener('click', () => {
-        document.getElementById('rows').replaceChildren();
-        setTimeout(() => { page = Math.min(page + 1, pages.length - 1); render(); }, 600);
-      });
-      document.getElementById('prev').addEventListener('click', () => {
-        page = Math.max(page - 1, 0);
-        render();
-      });
+      function go(target) {
+        document.getElementById('rows').innerHTML = '<tr><td colspan="10" class="spinner">Loading…</td></tr>';
+        setTimeout(() => {
+          page = target;
+          render();
+        }, 600);
+      }
+
       render();
     </script>
   </body>
