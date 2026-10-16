@@ -179,7 +179,12 @@ function renderRun(run) {
   const verb = zip ? 'collected' : 'saved';
   $('progress-count').textContent = `${run.done || 0} ${verb}${run.failed ? ` · ${run.failed} failed` : ''} / ${run.total || 0}`;
   $('bar-fill').style.width = run.total ? `${Math.round((processed / run.total) * 100)}%` : running ? '5%' : '100%';
-  const sizeMb = run.zipBytes ? ` (${(run.zipBytes / 1048576).toFixed(1)} MB)` : '';
+  const bytes = run.zipBytes || 0;
+  const sizeMb = !bytes
+    ? ''
+    : bytes < 1048576
+      ? ` (${Math.max(1, Math.round(bytes / 1024))} KB)`
+      : ` (${(bytes / 1048576).toFixed(1)} MB)`;
   $('progress-folder').textContent = zip
     ? run.zipFile
       ? `Saved to Downloads/${run.zipFile}${sizeMb}`
