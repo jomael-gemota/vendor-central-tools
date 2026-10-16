@@ -114,9 +114,9 @@ function renderItems() {
     meta.className = 'item-meta';
     const badge = document.createElement('span');
     badge.className = `badge ${item.kind}`;
-    badge.textContent = item.kind === 'link' ? 'PDF link' : 'Button';
+    badge.textContent = { link: 'PDF link', print: 'Agreement', click: 'Button' }[item.kind] || item.kind;
     const detail = document.createElement('span');
-    detail.textContent = item.url || item.label || item.context;
+    detail.textContent = item.kind === 'print' ? item.context : item.url || item.label || item.context;
     detail.title = item.url || item.context || '';
     meta.append(badge, detail);
 

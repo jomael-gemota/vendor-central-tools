@@ -219,6 +219,11 @@ h1 {
   color: #0b5394;
 }
 
+.badge.print {
+  background: #fff3e0;
+  color: #9a5b00;
+}
+
 .badge.click {
   background: #f3ecfb;
   color: #6b3fa0;
