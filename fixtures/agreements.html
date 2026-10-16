@@ -71,6 +71,11 @@
         [
           ['AGR-1004', 'Price Protection Agreement', 'Active', '2026-04-10', 'kat-link'],
           ['AGR-1005', 'Vendor Terms Amendment', 'Pending', '2026-06-01', 'link'],
+          ['AGR-1006', 'Marketing Development Funds', 'Active', '2026-07-01', 'blob'],
+        ],
+        [
+          ['AGR-1007', 'Accrual Agreement Q3', 'Active', '2026-08-01', 'link'],
+          ['AGR-1008', 'Co-op Marketing Agreement 2026', 'Draft', '2026-09-01', 'blob'],
         ],
       ];
       let page = 0;
@@ -84,6 +89,18 @@
           a.click();
           a.remove();
         }, 300);
+      }
+
+      async function blobDownload(id) {
+        const res = await fetch(`/files/${id}.pdf`);
+        const url = URL.createObjectURL(await res.blob());
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${id}.pdf`;
+        document.body.append(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
       }
 
       function render() {
@@ -110,7 +127,7 @@
           } else {
             const k = document.createElement('kat-button');
             k.setAttribute('label', 'Download');
-            k.addEventListener('click', () => triggerDownload(id));
+            k.addEventListener('click', () => (kind === 'blob' ? blobDownload(id) : triggerDownload(id)));
             action.append(k);
           }
           tr.append(action);
