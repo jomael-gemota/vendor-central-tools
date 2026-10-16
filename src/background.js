@@ -1,21 +1,25 @@
 const SCANNER_FILE = 'src/content/scanner.js';
-const MAX_PAGES = 50;
+const OFFSCREEN_URL = 'src/offscreen/offscreen.html';
+const OPTIONS_KEY = 'optionsV2';
+const MAX_PAGES = 200;
 const CLICK_CAPTURE_MS = 12000;
 const PAGE_CHANGE_TIMEOUT_MS = 15000;
 
 const DEFAULT_OPTIONS = {
   folder: 'VendorCentral Agreements',
   datedSubfolder: true,
+  outputMode: 'zip',
   delayMs: 800,
   customSelector: '',
   customOnly: false,
-  allPages: false,
+  allPages: true,
 };
 
 let pendingClick = null;
 let cancelRequested = false;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const today = () => new Date().toISOString().slice(0, 10);
 
 function sanitize(part, fallback = 'agreement') {
   const cleaned = String(part || '')
@@ -33,12 +37,17 @@ function folderFor(options) {
     .filter(Boolean)
     .join('/') || DEFAULT_OPTIONS.folder;
   if (!options.datedSubfolder) return base;
-  return `${base}/${new Date().toISOString().slice(0, 10)}`;
+  return `${base}/${today()}`;
+}
+
+function zipNameFor(options) {
+  const base = sanitize(String(options.folder || '').replace(/[\\/]+/g, ' '), DEFAULT_OPTIONS.folder);
+  return options.datedSubfolder ? `${base} ${today()}` : base;
 }
 
 async function getOptions() {
-  const { options } = await chrome.storage.local.get('options');
-  return { ...DEFAULT_OPTIONS, ...(options || {}) };
+  const stored = await chrome.storage.local.get(OPTIONS_KEY);
+  return { ...DEFAULT_OPTIONS, ...(stored[OPTIONS_KEY] || {}) };
 }
 
 async function setRun(patch) {
@@ -50,7 +59,7 @@ async function setRun(patch) {
 
 async function logRun(message, level = 'info') {
   const { run } = await chrome.storage.session.get('run');
-  const log = [...((run && run.log) || []), { message, level, at: Date.now() }].slice(-200);
+  const log = [...((run && run.log) || []), { message, level, at: Date.now() }].slice(-300);
   await setRun({ log });
 }
 
@@ -58,9 +67,9 @@ async function injectScanner(tabId) {
   await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: [SCANNER_FILE] });
 }
 
-async function runInFrames(tabId, func, args = [], frameIds) {
+async function runInFrames(tabId, func, args = [], frameIds, world) {
   const target = frameIds ? { tabId, frameIds } : { tabId, allFrames: true };
-  const results = await chrome.scripting.executeScript({ target, func, args });
+  const results = await chrome.scripting.executeScript({ target, func, args, ...(world ? { world } : {}) });
   return results.filter((r) => r && r.result !== undefined && r.result !== null);
 }
 
@@ -83,14 +92,67 @@ async function scanTab(tabId, options) {
   return items;
 }
 
-function uniqueNames(items) {
-  const counts = new Map();
+function uniqueNames(items, counts = new Map()) {
   return items.map((item) => {
     const base = sanitize(item.name);
-    const n = (counts.get(base) || 0) + 1;
-    counts.set(base, n);
+    const key = base.toLowerCase();
+    const n = (counts.get(key) || 0) + 1;
+    counts.set(key, n);
     return { ...item, fileBase: n > 1 ? `${base} (${n})` : base };
   });
+}
+
+// Runs both injected into the page (so the user's session cookies apply) and
+// directly in the service worker as a fallback, so it must stay self-contained.
+async function fetchAsBase64(url) {
+  try {
+    const res = await fetch(url, { credentials: 'include' });
+    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return { ok: true, base64: btoa(binary), size: bytes.length, contentType: res.headers.get('content-type') || '' };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+function installBlobKeeper() {
+  if (globalThis.__vcaeBlobKeeper) return true;
+  globalThis.__vcaeBlobKeeper = true;
+  const revoke = URL.revokeObjectURL.bind(URL);
+  URL.revokeObjectURL = (url) => setTimeout(() => revoke(url), 120000);
+  return true;
+}
+
+function isPdf(base64) {
+  try {
+    return atob(base64.slice(0, 1368)).includes('%PDF');
+  } catch {
+    return false;
+  }
+}
+
+async function fetchPdf(tabId, frameId, url) {
+  let result;
+  try {
+    const [res] = await runInFrames(tabId, fetchAsBase64, [url], [frameId ?? 0]);
+    result = res ? res.result : { ok: false, error: 'No response from page' };
+  } catch (err) {
+    result = { ok: false, error: err.message };
+  }
+  if (!result.ok && /^https?:/.test(url)) {
+    const direct = await fetchAsBase64(url);
+    result = direct.ok ? direct : { ok: false, error: `${result.error}; retry: ${direct.error}` };
+  }
+  if (!result.ok) return result;
+  if (!isPdf(result.base64)) {
+    const type = result.contentType.split(';')[0] || 'unknown type';
+    return { ok: false, error: `Response was not a PDF (${type}). Are you still signed in?` };
+  }
+  return result;
 }
 
 function trackDownload(downloadId) {
@@ -117,20 +179,21 @@ async function downloadUrl(url, filename) {
   return trackDownload(id);
 }
 
-function waitForClickResult(tabId, filename) {
+function waitForClickResult(tabId, filename, mode) {
   return new Promise((resolve) => {
     const finish = (result) => {
       clearTimeout(timer);
       chrome.tabs.onCreated.removeListener(onTabCreated);
       chrome.downloads.onDeterminingFilename.removeListener(renameClickDownload);
+      chrome.downloads.onCreated.removeListener(captureClickDownload);
       pendingClick = null;
       resolve(result);
     };
 
     const onTabCreated = (tab) => {
       if (tab.openerTabId !== tabId) return;
-      const onUpdated = async (updatedId, info, updated) => {
-        if (updatedId !== tab.id || !info.url && info.status !== 'complete') return;
+      const onUpdated = (updatedId, info, updated) => {
+        if (updatedId !== tab.id || (!info.url && info.status !== 'complete')) return;
         const url = info.url || updated.url;
         if (!url || !/^https?:/.test(url)) return;
         chrome.tabs.onUpdated.removeListener(onUpdated);
@@ -141,8 +204,9 @@ function waitForClickResult(tabId, filename) {
 
     const timer = setTimeout(() => finish({ ok: false, error: 'No download started after clicking' }), CLICK_CAPTURE_MS);
     chrome.tabs.onCreated.addListener(onTabCreated);
-    pendingClick = { filename, onCaptured: (downloadId) => finish({ ok: true, via: 'download', downloadId }) };
-    chrome.downloads.onDeterminingFilename.addListener(renameClickDownload);
+    pendingClick = { filename, finish };
+    if (mode === 'zip') chrome.downloads.onCreated.addListener(captureClickDownload);
+    else chrome.downloads.onDeterminingFilename.addListener(renameClickDownload);
   });
 }
 
@@ -154,29 +218,92 @@ function renameClickDownload(item, suggest) {
     return;
   }
   const ext = (item.filename.match(/\.[a-z0-9]{1,5}$/i) || ['.pdf'])[0];
-  const { filename, onCaptured } = pendingClick;
+  const { filename, finish } = pendingClick;
   suggest({ filename: `${filename}${ext}`, conflictAction: 'uniquify' });
-  onCaptured(item.id);
+  finish({ ok: true, via: 'download', downloadId: item.id });
 }
 
-async function processItem(tabId, item, folder) {
-  const filename = `${folder}/${item.fileBase}`;
-  if (item.kind === 'link' && item.url) {
-    return downloadUrl(item.url, `${filename}.pdf`);
+function captureClickDownload(item) {
+  if (!pendingClick || item.byExtensionId === chrome.runtime.id) return;
+  const url = item.finalUrl || item.url;
+  chrome.downloads
+    .cancel(item.id)
+    .then(() => chrome.downloads.erase({ id: item.id }))
+    .catch(() => {});
+  pendingClick.finish({ ok: true, via: 'captured', url });
+}
+
+async function clickAndWait(tabId, item, filename, mode) {
+  if (mode === 'zip') {
+    await runInFrames(tabId, installBlobKeeper, [], [item.frameId], 'MAIN').catch(() => {});
   }
-  const waiter = waitForClickResult(tabId, filename);
+  const waiter = waitForClickResult(tabId, filename, mode);
   const [clicked] = await runInFrames(tabId, (id) => globalThis.__vcAgreementExtractor.clickItem(id), [item.id], [item.frameId]);
   if (!clicked || !clicked.result.ok) {
-    if (pendingClick) pendingClick.onCaptured(null);
+    if (pendingClick) pendingClick.finish({ ok: false });
     await waiter;
     return { ok: false, error: (clicked && clicked.result.error) || 'Could not click element' };
   }
-  const result = await waiter;
+  return waiter;
+}
+
+async function saveItemAsFile(tabId, item, folder) {
+  const filename = `${folder}/${item.fileBase}`;
+  if (item.kind === 'link' && item.url) return downloadUrl(item.url, `${filename}.pdf`);
+  const result = await clickAndWait(tabId, item, filename, 'files');
   if (!result.ok) return result;
-  if (result.via === 'download') return result.downloadId ? trackDownload(result.downloadId) : result;
+  if (result.via === 'download') return trackDownload(result.downloadId);
   const outcome = await downloadUrl(result.url, `${filename}.pdf`);
   if (outcome.ok) await chrome.tabs.remove(result.tabToClose).catch(() => {});
   return outcome;
+}
+
+async function collectItemForZip(tabId, item) {
+  let url = item.kind === 'link' ? item.url : null;
+  let tabToClose = null;
+  if (!url) {
+    const result = await clickAndWait(tabId, item, item.fileBase, 'zip');
+    if (!result.ok) return result;
+    url = result.url;
+    tabToClose = result.tabToClose;
+  }
+  const pdf = await fetchPdf(tabId, item.frameId, url);
+  if (tabToClose) await chrome.tabs.remove(tabToClose).catch(() => {});
+  if (!pdf.ok) return pdf;
+  if (!item.url) item.url = url;
+  return { ok: true, base64: pdf.base64, size: pdf.size };
+}
+
+async function ensureOffscreen() {
+  const contexts = await chrome.runtime.getContexts({
+    contextTypes: ['OFFSCREEN_DOCUMENT'],
+    documentUrls: [chrome.runtime.getURL(OFFSCREEN_URL)],
+  });
+  if (contexts.length) return;
+  await chrome.offscreen.createDocument({
+    url: OFFSCREEN_URL,
+    reasons: ['BLOBS'],
+    justification: 'Bundle the downloaded agreement PDFs into a single ZIP file.',
+  });
+}
+
+async function zipCall(message) {
+  const res = await chrome.runtime.sendMessage(message);
+  if (!res || !res.ok) throw new Error((res && res.error) || 'ZIP builder did not respond');
+  return res;
+}
+
+async function closeOffscreen() {
+  await chrome.offscreen.closeDocument().catch(() => {});
+}
+
+async function saveZip(zipName) {
+  const built = await zipCall({ type: 'zip-build' });
+  const outcome = await downloadUrl(built.url, `${zipName}.zip`);
+  await zipCall({ type: 'zip-release' }).catch(() => {});
+  await closeOffscreen();
+  if (!outcome.ok) throw new Error(`Saving the ZIP failed: ${outcome.error}`);
+  return built;
 }
 
 async function waitForPageChange(tabId, before) {
@@ -185,35 +312,65 @@ async function waitForPageChange(tabId, before) {
     await sleep(500);
     try {
       await injectScanner(tabId);
-      const sigs = await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.signature());
-      const now = sigs.map((r) => r.result).join('||');
+      const now = await pageSignature(tabId);
       if (now && now !== before) {
         await sleep(400);
-        return true;
+        return now;
       }
     } catch {
       // Page may be mid-render; keep polling.
     }
   }
-  return false;
+  return null;
+}
+
+async function pageSignature(tabId) {
+  const sigs = await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.signature());
+  return sigs.map((r) => r.result).join('||');
 }
 
 async function startRun(tabId, selectedItems, options) {
   cancelRequested = false;
-  const folder = folderFor(options);
+  const zipMode = options.outputMode !== 'files';
+  const folder = zipMode ? zipNameFor(options) : folderFor(options);
   await chrome.storage.session.set({
-    run: { status: 'running', tabId, folder, total: 0, done: 0, failed: 0, page: 1, log: [], startedAt: Date.now() },
+    run: {
+      status: 'running',
+      mode: zipMode ? 'zip' : 'files',
+      tabId,
+      folder,
+      total: 0,
+      done: 0,
+      failed: 0,
+      page: 1,
+      log: [],
+      startedAt: Date.now(),
+    },
   });
 
-  const downloadedUrls = new Set();
+  const handledUrls = new Set();
+  const nameCounts = new Map();
+  const seenPages = new Set();
   let total = 0;
   let done = 0;
   let failed = 0;
+  let zipBytes = 0;
   let items = selectedItems;
+  let outcome = { status: 'finished' };
 
   try {
+    if (zipMode) {
+      await ensureOffscreen();
+      await zipCall({ type: 'zip-reset' });
+    }
+    await injectScanner(tabId);
+    seenPages.add(await pageSignature(tabId));
+
     for (let page = 1; page <= MAX_PAGES; page++) {
-      const fresh = uniqueNames(items.filter((i) => !i.url || !downloadedUrls.has(i.url)));
+      const fresh = uniqueNames(
+        items.filter((i) => !i.url || !handledUrls.has(i.url)),
+        nameCounts,
+      );
       total += fresh.length;
       await setRun({ total, page });
       if (options.allPages) await logRun(`Page ${page}: ${fresh.length} agreement(s) found`);
@@ -222,46 +379,79 @@ async function startRun(tabId, selectedItems, options) {
         if (cancelRequested) throw new Error('Cancelled');
         let result;
         try {
-          result = await processItem(tabId, item, folder);
+          if (zipMode) {
+            result = await collectItemForZip(tabId, item);
+            if (result.ok) {
+              await zipCall({ type: 'zip-add', name: `${folder}/${item.fileBase}.pdf`, base64: result.base64 });
+              zipBytes += result.size;
+            }
+          } else {
+            result = await saveItemAsFile(tabId, item, folder);
+          }
         } catch (err) {
           result = { ok: false, error: err.message };
         }
-        if (item.url) downloadedUrls.add(item.url);
+        if (item.url) handledUrls.add(item.url);
         if (result.ok) {
           done++;
-          await logRun(`Saved ${item.fileBase}`);
+          await logRun(`${zipMode ? 'Added' : 'Saved'} ${item.fileBase}`);
         } else {
           failed++;
           await logRun(`Failed ${item.fileBase}: ${result.error}`, 'error');
         }
-        await setRun({ done, failed });
+        await setRun({ done, failed, zipBytes });
         await sleep(Math.max(0, Number(options.delayMs) || 0));
       }
 
       if (!options.allPages) break;
-      const before = (await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.signature()))
-        .map((r) => r.result)
-        .join('||');
+      if (cancelRequested) throw new Error('Cancelled');
+      const before = await pageSignature(tabId);
       const moved = (await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.goNextPage())).some(
         (r) => r.result.ok,
       );
       if (!moved) {
-        await logRun('No further pages.');
+        await logRun(`Reached the last page (${page}).`);
         break;
       }
-      if (!(await waitForPageChange(tabId, before))) {
-        await logRun('Next page did not load in time; stopping.', 'error');
+      const after = await waitForPageChange(tabId, before);
+      if (!after) {
+        await logRun('Next page did not load in time; stopping here.', 'error');
         break;
       }
+      if (seenPages.has(after)) {
+        await logRun(`Reached the last page (${page}).`);
+        break;
+      }
+      seenPages.add(after);
       items = await scanTab(tabId, options);
     }
-    await setRun({ status: 'finished', finishedAt: Date.now() });
   } catch (err) {
-    await setRun({ status: err.message === 'Cancelled' ? 'cancelled' : 'error', error: err.message, finishedAt: Date.now() });
+    outcome = { status: err.message === 'Cancelled' ? 'cancelled' : 'error', error: err.message };
   }
+
+  if (zipMode) {
+    try {
+      if (done > 0) {
+        await setRun({ status: 'zipping' });
+        await logRun(`Creating ${folder}.zip with ${done} PDF(s)…`);
+        await saveZip(folder);
+        await setRun({ zipFile: `${folder}.zip` });
+        await logRun(`Saved ${folder}.zip to your Downloads folder.`);
+      } else {
+        await closeOffscreen();
+        if (outcome.status === 'finished') {
+          outcome = { status: 'error', error: 'No PDFs could be downloaded, so no ZIP was created.' };
+        }
+      }
+    } catch (err) {
+      outcome = { status: 'error', error: err.message };
+    }
+  }
+  await setRun({ ...outcome, finishedAt: Date.now() });
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || typeof msg.type !== 'string' || msg.type.startsWith('zip-')) return false;
   (async () => {
     switch (msg.type) {
       case 'scan': {
@@ -271,7 +461,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       }
       case 'download': {
         const { run } = await chrome.storage.session.get('run');
-        if (run && run.status === 'running') return { ok: false, error: 'A download run is already in progress.' };
+        if (run && (run.status === 'running' || run.status === 'zipping')) {
+          return { ok: false, error: 'A download run is already in progress.' };
+        }
         const options = { ...(await getOptions()), ...(msg.options || {}) };
         startRun(msg.tabId, msg.items, options);
         return { ok: true };
@@ -291,4 +483,4 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return true;
 });
 
-globalThis.__vcae = { sanitize, folderFor, uniqueNames, DEFAULT_OPTIONS };
+globalThis.__vcae = { sanitize, folderFor, zipNameFor, uniqueNames, DEFAULT_OPTIONS };
