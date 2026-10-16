@@ -15,22 +15,29 @@ const referenced = [
   manifest.background?.service_worker,
   manifest.action?.default_popup,
   'src/content/scanner.js',
+  'src/offscreen/offscreen.html',
+  'src/offscreen/offscreen.js',
+  'src/lib/zip.js',
 ].filter(Boolean);
+
+if (!manifest.permissions?.includes('offscreen')) errors.push('"offscreen" permission is required for ZIP output');
 
 for (const file of referenced) {
   if (!existsSync(join(root, file))) errors.push(`referenced file not found: ${file}`);
 }
 
-const popupHtml = readFileSync(join(root, manifest.action.default_popup), 'utf8');
-for (const [, ref] of popupHtml.matchAll(/(?:src|href)="([^"#:]+)"/g)) {
-  if (!existsSync(join(root, dirname(manifest.action.default_popup), ref))) {
-    errors.push(`popup references missing file: ${ref}`);
+for (const page of [manifest.action.default_popup, 'src/offscreen/offscreen.html']) {
+  const html = readFileSync(join(root, page), 'utf8');
+  for (const [, ref] of html.matchAll(/(?:src|href)="([^"#:]+)"/g)) {
+    if (!existsSync(join(root, dirname(page), ref))) errors.push(`${page} references missing file: ${ref}`);
   }
 }
 
 const background = readFileSync(join(root, manifest.background.service_worker), 'utf8');
-const scannerRef = background.match(/SCANNER_FILE = '([^']+)'/);
-if (!scannerRef || !existsSync(join(root, scannerRef[1]))) errors.push('background SCANNER_FILE path is invalid');
+for (const constant of ['SCANNER_FILE', 'OFFSCREEN_URL']) {
+  const ref = background.match(new RegExp(`${constant} = '([^']+)'`));
+  if (!ref || !existsSync(join(root, ref[1]))) errors.push(`background ${constant} path is invalid`);
+}
 
 if (errors.length) {
   console.error(`manifest check failed:\n- ${errors.join('\n- ')}`);
