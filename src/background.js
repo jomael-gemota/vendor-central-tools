@@ -122,6 +122,7 @@ function waitForClickResult(tabId, filename) {
     const finish = (result) => {
       clearTimeout(timer);
       chrome.tabs.onCreated.removeListener(onTabCreated);
+      chrome.downloads.onDeterminingFilename.removeListener(renameClickDownload);
       pendingClick = null;
       resolve(result);
     };
@@ -141,19 +142,22 @@ function waitForClickResult(tabId, filename) {
     const timer = setTimeout(() => finish({ ok: false, error: 'No download started after clicking' }), CLICK_CAPTURE_MS);
     chrome.tabs.onCreated.addListener(onTabCreated);
     pendingClick = { filename, onCaptured: (downloadId) => finish({ ok: true, via: 'download', downloadId }) };
+    chrome.downloads.onDeterminingFilename.addListener(renameClickDownload);
   });
 }
 
-chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-  if (pendingClick && item.byExtensionId !== chrome.runtime.id) {
-    const ext = (item.filename.match(/\.[a-z0-9]{1,5}$/i) || ['.pdf'])[0];
-    const { filename, onCaptured } = pendingClick;
-    suggest({ filename: `${filename}${ext}`, conflictAction: 'uniquify' });
-    onCaptured(item.id);
+// Registered only while a click is pending: suggest() with no arguments would
+// discard the filename passed to chrome.downloads.download for link items.
+function renameClickDownload(item, suggest) {
+  if (!pendingClick || item.byExtensionId === chrome.runtime.id) {
+    suggest();
     return;
   }
-  suggest();
-});
+  const ext = (item.filename.match(/\.[a-z0-9]{1,5}$/i) || ['.pdf'])[0];
+  const { filename, onCaptured } = pendingClick;
+  suggest({ filename: `${filename}${ext}`, conflictAction: 'uniquify' });
+  onCaptured(item.id);
+}
 
 async function processItem(tabId, item, folder) {
   const filename = `${folder}/${item.fileBase}`;
