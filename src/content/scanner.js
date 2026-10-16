@@ -245,15 +245,28 @@
     return { ok: true };
   }
 
+  function isDisabledControl(el) {
+    if (isDisabled(el)) return true;
+    const parent = parentDeep(el);
+    return Boolean(parent && parent.matches && parent.matches('li, span') && isDisabled(parent));
+  }
+
   function findNextControl() {
-    const controls = deepQueryAll(document, `${BUTTON_SELECTOR}, a, [class*="next" i], kat-pagination [part*="next" i]`);
+    const controls = deepQueryAll(
+      document,
+      `${BUTTON_SELECTOR}, a, [class*="next" i], [part*="next" i], [data-testid*="next" i], [aria-label*="next" i]`,
+    );
     for (const el of controls) {
-      if (isDisabled(el)) continue;
+      if (isDisabledControl(el)) continue;
       const aria = clean(el.getAttribute('aria-label'));
       const text = deepText(el);
-      const cls = el.getAttribute('class') || '';
-      const inPager = closestDeep(el, 'kat-pagination, [class*="pagination" i], [role="navigation"], nav');
-      if (NEXT_LABEL.test(text) || /^next( page)?$/i.test(aria) || (inPager && /\bnext\b/i.test(`${cls} ${aria}`))) {
+      const hints = ['class', 'part', 'data-testid'].map((a) => el.getAttribute(a) || '').join(' ');
+      const inPager = closestDeep(el, 'kat-pagination, [class*="pagination" i], [class*="pager" i], [role="navigation"], nav');
+      if (
+        NEXT_LABEL.test(text) ||
+        /^next( page)?$/i.test(aria) ||
+        (inPager && (/\bnext\b/i.test(`${hints} ${aria}`) || /\bnext\b/i.test(hints.replace(/[-_]/g, ' '))))
+      ) {
         return el;
       }
     }
@@ -269,7 +282,14 @@
   }
 
   function signature() {
-    return scan().items.map((i) => i.url || i.name).join('|');
+    const rows = deepQueryAll(document, ROW_SELECTOR)
+      .slice(0, 100)
+      .map(deepText)
+      .join('\n');
+    const links = deepQueryAll(document, LINK_SELECTOR)
+      .map((el) => el.getAttribute('href'))
+      .join('|');
+    return `${links}#${rows}`;
   }
 
   globalThis.__vcAgreementExtractor = { scan, clickItem, goNextPage, signature, deepQueryAll };
