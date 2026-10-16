@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Vendor Central Agreement PDF Extractor",
+  "short_name": "VC Agreements",
+  "version": "1.0.0",
+  "description": "Find and bulk-download every PDF agreement on the Amazon Vendor Central page you already have open.",
+  "minimum_chrome_version": "110",
+  "permissions": ["activeTab", "scripting", "downloads", "storage", "tabs"],
+  "host_permissions": [
+    "https://vendorcentral.amazon.com/*",
+    "https://vendorcentral.amazon.ca/*",
+    "https://vendorcentral.amazon.com.mx/*",
+    "https://vendorcentral.amazon.com.br/*",
+    "https://vendorcentral.amazon.co.uk/*",
+    "https://vendorcentral.amazon.de/*",
+    "https://vendorcentral.amazon.fr/*",
+    "https://vendorcentral.amazon.it/*",
+    "https://vendorcentral.amazon.es/*",
+    "https://vendorcentral.amazon.nl/*",
+    "https://vendorcentral.amazon.co.jp/*",
+    "https://vendorcentral.amazon.com.au/*",
+    "https://vendorcentral.amazon.in/*"
+  ],
+  "background": {
+    "service_worker": "src/background.js"
+  },
+  "action": {
+    "default_title": "Extract agreement PDFs",
+    "default_popup": "src/popup/popup.html"
+  }
+}
