@@ -92,6 +92,7 @@ Requires Node 18+.
 npm install
 npm run check      # lint (ESLint) -> unit tests (node:test + jsdom) -> manifest validation
 npm run fixture    # mock Agreements page at http://127.0.0.1:47321/vcnext/finance
+npm run package    # dist/vendor-central-agreement-extractor/ (load this) + a .zip of it
 ```
 
 `npm run check` covers linting, the scanner unit tests, and checking that every file the
