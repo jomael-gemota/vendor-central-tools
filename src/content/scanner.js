@@ -79,7 +79,11 @@
     for (const icon of deepQueryAll(el, 'kat-icon[name], [data-icon]')) {
       candidates.push(icon.getAttribute('name') || icon.getAttribute('data-icon'));
     }
-    return clean(candidates.filter(Boolean).join(' '));
+    const unique = [];
+    for (const part of candidates.map(clean).filter(Boolean)) {
+      if (!unique.some((u) => u.toLowerCase().includes(part.toLowerCase()))) unique.push(part);
+    }
+    return unique.join(' ');
   }
 
   function isDisabled(el) {

@@ -111,6 +111,19 @@ test('goNextPage clicks an enabled Next control and skips disabled ones', () => 
   assert.equal(api.goNextPage().ok, false);
 });
 
+test('does not repeat a label that appears in both attributes and text', () => {
+  const window = load('<table><tr><td>AGR-7</td><td id="c"></td></tr></table>');
+  const host = window.document.createElement('kat-button');
+  host.setAttribute('label', 'Download');
+  const inner = window.document.createElement('button');
+  inner.textContent = 'Download';
+  host.attachShadow({ mode: 'open' }).append(inner);
+  window.document.getElementById('c').append(host);
+  const [item] = inject(window).scan().items;
+  assert.equal(item.label, 'Download');
+  assert.equal(item.name, 'AGR-7');
+});
+
 test('injecting twice keeps a single instance', () => {
   const window = load(TABLE);
   const first = inject(window);
