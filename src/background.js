@@ -1,4 +1,5 @@
 const SCANNER_FILE = 'src/content/scanner.js';
+const PRINT_HOOK_FILE = 'src/content/print-hook.js';
 const OFFSCREEN_URL = 'src/offscreen/offscreen.html';
 const OPTIONS_KEY = 'optionsV2';
 const MAX_PAGES = 200;
@@ -69,7 +70,11 @@ async function injectScanner(tabId) {
 
 async function runInFrames(tabId, func, args = [], frameIds, world) {
   const target = frameIds ? { tabId, frameIds } : { tabId, allFrames: true };
-  const results = await chrome.scripting.executeScript({ target, func, args, ...(world ? { world } : {}) });
+  const results = await withTimeout(
+    chrome.scripting.executeScript({ target, func, args, ...(world ? { world } : {}) }),
+    25000,
+    'The page stopped responding (a print dialog may be open in it).',
+  );
   return results.filter((r) => r && r.result !== undefined && r.result !== null);
 }
 
@@ -298,85 +303,24 @@ async function clickAndWait(tabId, item, filename, mode) {
   return result;
 }
 
-// Runs in the page's main world (every frame). While armed, print() on this
-// window, on same-origin iframes and on windows it opens is recorded instead of
-// opening Chrome's print dialog. Non-top windows also keep an HTML snapshot,
-// because they can only be reproduced by re-rendering that markup.
-function armPrintCatcher(armed) {
-  const w = globalThis;
-  const kindHere = w === w.top ? 'top' : 'frame';
-  const snapshot = (win) => {
-    try {
-      const doc = win.document;
-      const clone = doc.documentElement.cloneNode(true);
-      clone.querySelectorAll('script').forEach((s) => s.remove());
-      const live = doc.querySelectorAll('input, textarea, select');
-      clone.querySelectorAll('input, textarea, select').forEach((el, i) => {
-        const src = live[i];
-        if (!src) return;
-        if (el.tagName === 'TEXTAREA') el.textContent = src.value;
-        else if (el.tagName === 'SELECT') [...el.options].forEach((o, j) => (o.selected = src.options[j]?.selected));
-        else if (/checkbox|radio/i.test(src.type)) el.toggleAttribute('checked', src.checked);
-        else el.setAttribute('value', src.value);
-      });
-      let head = clone.querySelector('head');
-      if (!head) {
-        head = doc.createElement('head');
-        clone.prepend(head);
-      }
-      if (!head.querySelector('base')) {
-        const base = doc.createElement('base');
-        base.href = doc.baseURI && !/^about:/.test(doc.baseURI) ? doc.baseURI : w.location.href;
-        head.prepend(base);
-      }
-      return `<!DOCTYPE html>${clone.outerHTML}`;
-    } catch {
-      return '';
-    }
-  };
-  const patch = (win, kind) => {
-    try {
-      if (!win || win.__vcaePrintPatched) return;
-      win.__vcaePrintPatched = true;
-      const original = win.print;
-      win.print = function print() {
-        if (!w.__vcaePrint || !w.__vcaePrint.armed) return original.call(win);
-        w.__vcaePrint.caught = { kind, html: kind === 'top' ? '' : snapshot(win) };
-      };
-    } catch {
-      // Cross-origin window: its print() cannot be intercepted.
-    }
-  };
-
-  if (!w.__vcaePrint) {
-    w.__vcaePrint = { armed: false, caught: null };
-    patch(w, kindHere);
-    const nativeOpen = w.open;
-    w.open = function open(...args) {
-      const popup = nativeOpen.apply(this, args);
-      if (w.__vcaePrint.armed && popup) patch(popup, 'popup');
-      return popup;
-    };
-    const desc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow');
-    if (desc && desc.get) {
-      Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
-        configurable: true,
-        enumerable: desc.enumerable,
-        get() {
-          const cw = desc.get.call(this);
-          if (cw && w.__vcaePrint.armed) patch(cw, 'frame');
-          return cw;
-        },
-      });
-    }
+async function armPrintHook(tabId, armed) {
+  if (armed) {
+    await chrome.scripting
+      .executeScript({ target: { tabId, allFrames: true }, files: [PRINT_HOOK_FILE], world: 'MAIN' })
+      .catch(() => {});
   }
-  w.__vcaePrint.armed = armed;
-  w.__vcaePrint.caught = null;
-  return true;
+  await runInFrames(tabId, (a) => globalThis.__vcaePrintHook && globalThis.__vcaePrintHook.arm(a), [armed], undefined, 'MAIN');
 }
 
-function readCaughtPrint() {
-  return (globalThis.__vcaePrint && globalThis.__vcaePrint.caught) || '';
+async function readCaughtPrint(tabId) {
+  const results = await runInFrames(
+    tabId,
+    () => (globalThis.__vcaePrintHook ? globalThis.__vcaePrintHook.caught() : ''),
+    [],
+    undefined,
+    'MAIN',
+  ).catch(() => []);
+  return (results.find((r) => r.result) || {}).result || null;
 }
 
 const debuggerTabs = new Set();
@@ -392,7 +336,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 
 async function attachDebugger(tabId) {
   if (debuggerTabs.has(tabId)) return;
-  await chrome.debugger.attach({ tabId }, '1.3');
+  await withTimeout(chrome.debugger.attach({ tabId }, '1.3'), 10000, 'Could not connect to the tab to print it.');
   debuggerTabs.add(tabId);
 }
 
@@ -404,10 +348,77 @@ async function detachDebugger(tabId) {
 
 const cdp = (tabId, method, params = {}) => chrome.debugger.sendCommand({ tabId }, method, params);
 
+function withTimeout(promise, ms, message) {
+  let timer;
+  const timeout = new Promise((_, reject) => (timer = setTimeout(() => reject(new Error(message)), ms)));
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function printTabToPdf(tabId) {
   await attachDebugger(tabId);
-  const { data } = await cdp(tabId, 'Page.printToPDF', { printBackground: true, preferCSSPageSize: true });
+  const { data } = await withTimeout(
+    cdp(tabId, 'Page.printToPDF', { printBackground: true, preferCSSPageSize: true }),
+    60000,
+    'Chrome took too long to create the PDF.',
+  );
   return data;
+}
+
+const DOCUMENT_STATE = `(() => {
+  const body = document.body;
+  return {
+    ready: document.readyState,
+    text: body ? body.innerText.trim().length : 0,
+    html: document.documentElement ? document.documentElement.outerHTML.length : 0,
+  };
+})()`;
+
+// The print tab Vendor Central opens starts as about:blank and is filled in by
+// script, sometimes after a delay, and does not always call print() itself.
+// Wait until it has content that has stopped changing, then print it directly.
+async function printPrintTab(tabId) {
+  await attachDebugger(tabId);
+  const noDialog = 'window.print = function print() {};';
+  await withTimeout(cdp(tabId, 'Page.addScriptToEvaluateOnNewDocument', { source: noDialog }), 3000, 'busy').catch(
+    () => {},
+  );
+  await withTimeout(cdp(tabId, 'Runtime.evaluate', { expression: noDialog }), 2000, 'busy').catch(() => {});
+  await waitForTabComplete(tabId);
+  const deadline = Date.now() + 30000;
+  let last = null;
+  let stable = 0;
+  let unresponsive = 0;
+  while (Date.now() < deadline) {
+    await sleep(400);
+    let state;
+    try {
+      ({ result: { value: state } } = await withTimeout(
+        cdp(tabId, 'Runtime.evaluate', { expression: DOCUMENT_STATE, returnByValue: true }),
+        3000,
+        'busy',
+      ));
+      unresponsive = 0;
+    } catch {
+      if (++unresponsive >= 3) {
+        throw new Error("Chrome's print dialog opened in the print tab and blocked the capture.");
+      }
+      continue;
+    }
+    if (!state || state.text === 0) {
+      last = null;
+      stable = 0;
+      continue;
+    }
+    const signature = `${state.ready}:${state.text}:${state.html}`;
+    stable = signature === last && state.ready === 'complete' ? stable + 1 : 0;
+    last = signature;
+    if (stable >= 2) break;
+  }
+  if (!last) throw new Error('The print tab stayed empty.');
+  await withTimeout(cdp(tabId, 'Runtime.evaluate', { expression: WAIT_FOR_ASSETS, awaitPromise: true }), 8000, 'busy').catch(
+    () => {},
+  );
+  return printTabToPdf(tabId);
 }
 
 const WAIT_FOR_ASSETS = `new Promise((done) => {
@@ -425,7 +436,9 @@ async function printHtmlToPdf(html) {
     await cdp(tab.id, 'Page.enable');
     const { frameTree } = await cdp(tab.id, 'Page.getFrameTree');
     await cdp(tab.id, 'Page.setDocumentContent', { frameId: frameTree.frame.id, html });
-    await cdp(tab.id, 'Runtime.evaluate', { expression: WAIT_FOR_ASSETS, awaitPromise: true });
+    await withTimeout(cdp(tab.id, 'Runtime.evaluate', { expression: WAIT_FOR_ASSETS, awaitPromise: true }), 8000, 'busy').catch(
+      () => {},
+    );
     const { data } = await cdp(tab.id, 'Page.printToPDF', { printBackground: true, preferCSSPageSize: true });
     return data;
   } finally {
@@ -499,9 +512,11 @@ async function clickPrintButton(tabId, frameId) {
     if (target && target.result.ok && target.result.reachable) {
       await attachDebugger(tabId);
       const { x, y } = target.result;
-      await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-      await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-      await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+      // A click that ends in a real print dialog never acknowledges, so don't wait on it forever.
+      const mouse = (params) => withTimeout(cdp(tabId, 'Input.dispatchMouseEvent', { x, y, ...params }), 4000, 'busy');
+      await mouse({ type: 'mouseMoved' }).catch(() => {});
+      await mouse({ type: 'mousePressed', button: 'left', clickCount: 1 }).catch(() => {});
+      await mouse({ type: 'mouseReleased', button: 'left', clickCount: 1 }).catch(() => {});
       return;
     }
   }
@@ -520,7 +535,7 @@ function watchForPopup(tabId) {
 
 async function printAgreement(tabId, item) {
   const frames = [item.frameId];
-  await runInFrames(tabId, armPrintCatcher, [true], undefined, 'MAIN');
+  await armPrintHook(tabId, true);
 
   const [opened] = await runInFrames(tabId, (id) => globalThis.__vcAgreementExtractor.clickItem(id), [item.id], frames);
   if (!opened || !opened.result.ok) return { ok: false, error: (opened && opened.result.error) || 'Could not click the title' };
@@ -538,20 +553,15 @@ async function printAgreement(tabId, item) {
     let caught = null;
     for (let waited = 0; waited < 10000 && !caught && popup.tabId === null; waited += 250) {
       await sleep(250);
-      const results = await runInFrames(tabId, readCaughtPrint, [], undefined, 'MAIN').catch(() => []);
-      caught = (results.find((r) => r.result) || {}).result || null;
+      caught = await readCaughtPrint(tabId);
     }
 
-    if (caught && caught.kind === 'top') {
+    if (popup.tabId !== null) {
+      pdf = await printPrintTab(popup.tabId);
+    } else if (caught && caught.kind === 'top') {
       pdf = await printTabToPdf(tabId);
     } else if (caught && caught.html) {
       pdf = await printHtmlToPdf(caught.html);
-    } else if (popup.tabId !== null) {
-      await waitForTabComplete(popup.tabId);
-      await sleep(800);
-      const late = await runInFrames(tabId, readCaughtPrint, [], undefined, 'MAIN').catch(() => []);
-      const snap = (late.find((r) => r.result) || {}).result;
-      pdf = snap && snap.html ? await printHtmlToPdf(snap.html) : await printTabToPdf(popup.tabId);
     } else {
       throw new Error('Clicking Print did not start printing.');
     }
@@ -562,8 +572,9 @@ async function printAgreement(tabId, item) {
     if (popup.tabId !== null) {
       await detachDebugger(popup.tabId);
       await chrome.tabs.remove(popup.tabId).catch(() => {});
+      await chrome.tabs.update(tabId, { active: true }).catch(() => {});
     }
-    await runInFrames(tabId, armPrintCatcher, [false], undefined, 'MAIN').catch(() => {});
+    await armPrintHook(tabId, false).catch(() => {});
     await closeAgreementWindow(tabId, item.frameId);
   }
 
