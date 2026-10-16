@@ -23,6 +23,7 @@
 
   const registry = new Map();
   let nextId = 1;
+  let agreementTable = null;
 
   function* walk(root) {
     const walker = (root.ownerDocument || root).createTreeWalker(root, 1);
@@ -269,6 +270,7 @@
       const titleIdx = headers.findIndex((h) => /^(agreement\s+)?(title|name)$/i.test(h));
       const idIdx = headers.findIndex((h) => /agreement\s*(id|number|no\.?|#)/i.test(h) && !/related/i.test(h));
       if (titleIdx < 0 || idIdx < 0) continue;
+      agreementTable = table;
 
       const items = [];
       const rows = [...table.querySelectorAll('tr, [role="row"]')].filter(
@@ -419,34 +421,111 @@
     return Boolean(parent && parent.matches && parent.matches('li, span') && isDisabled(parent));
   }
 
-  function findNextControl() {
-    const controls = deepQueryAll(
-      document,
-      `${BUTTON_SELECTOR}, a, [class*="next" i], [part*="next" i], [data-testid*="next" i], [aria-label*="next" i]`,
+  const PAGER_SELECTOR =
+    'kat-pagination, [class*="pagination" i], [class*="pager" i], [class*="paging" i], [role="navigation"], nav';
+  const STRICT_PAGER_SELECTOR = 'kat-pagination, [class*="pagination" i], [class*="pager" i], [class*="paging" i]';
+
+  function nextCandidates(root) {
+    return deepQueryAll(
+      root,
+      `${BUTTON_SELECTOR}, a, [class*="next" i], [part*="next" i], [data-testid*="next" i], [aria-label*="next" i], ` +
+        '[part*="right" i], [class*="arrow-right" i]',
     );
-    for (const el of controls) {
-      if (isDisabledControl(el)) continue;
-      const aria = clean(el.getAttribute('aria-label'));
-      const text = deepText(el);
-      const hints = ['class', 'part', 'data-testid'].map((a) => el.getAttribute(a) || '').join(' ');
-      const inPager = closestDeep(el, 'kat-pagination, [class*="pagination" i], [class*="pager" i], [role="navigation"], nav');
-      if (
-        NEXT_LABEL.test(text) ||
-        /^next( page)?$/i.test(aria) ||
-        (inPager && (/\bnext\b/i.test(`${hints} ${aria}`) || /\bnext\b/i.test(hints.replace(/[-_]/g, ' '))))
-      ) {
-        return el;
-      }
+  }
+
+  function looksLikeNext(el) {
+    if (isDisabledControl(el)) return false;
+    const aria = clean(el.getAttribute('aria-label') || el.getAttribute('title'));
+    const text = deepText(el);
+    const hints = ['class', 'part', 'data-testid', 'data-action', 'name']
+      .map((a) => el.getAttribute(a) || '')
+      .join(' ')
+      .replace(/[-_]/g, ' ');
+    const inPager = Boolean(closestDeep(el, PAGER_SELECTOR));
+    if (NEXT_LABEL.test(text) || /^(go to )?next( page)?$/i.test(aria)) return true;
+    return inPager && /\b(next|right|forward)\b/i.test(`${hints} ${aria}`);
+  }
+
+  // A numbered pager without a Next control: click the number after the current one.
+  function nextPageNumber(root) {
+    for (const pager of deepQueryAll(root, PAGER_SELECTOR)) {
+      const current = deepQueryAll(pager, '[aria-current="page"], [aria-current="true"], .a-selected, [class*="selected" i], [class*="active" i], [class*="current" i]')
+        .map((el) => Number(deepText(el)))
+        .find((n) => Number.isInteger(n) && n > 0);
+      if (!current) continue;
+      const target = deepQueryAll(pager, `${BUTTON_SELECTOR}, a`).find(
+        (el) => !isDisabledControl(el) && deepText(el) === String(current + 1),
+      );
+      if (target) return target;
     }
     return null;
+  }
+
+  // Search outward from the Agreements table, so a "Next" in an unrelated widget
+  // elsewhere on the page (carousel, notifications) is never chosen over the table's own.
+  function findNextControl() {
+    if (!agreementTable || !agreementTable.isConnected) scanAgreementTable({ register: false });
+    const table = agreementTable && agreementTable.isConnected ? agreementTable : null;
+    if (table) {
+      let scope = table;
+      for (let level = 0; level < 8 && scope; level++) {
+        const found = bestNext(nextCandidates(scope).filter(looksLikeNext), table) || nextPageNumber(scope);
+        // The table's own pager is present but has nothing left to click: last page.
+        const pagers = deepQueryAll(scope, STRICT_PAGER_SELECTOR);
+        if (pagers.length && !(found && closestDeep(found, PAGER_SELECTOR))) return null;
+        if (found) return found;
+        scope = parentDeep(scope);
+      }
+      return null;
+    }
+    return bestNext(nextCandidates(document).filter(looksLikeNext), null) || nextPageNumber(document);
+  }
+
+  // Rank: inside a pagination bar first, then placed after the table, then anything.
+  function bestNext(matches, table) {
+    const tableRoot = table && table.getRootNode();
+    const inTableTree = (el) => {
+      while (el && el.getRootNode() !== tableRoot && el.getRootNode().host) el = el.getRootNode().host;
+      return el;
+    };
+    const follows = (el) => {
+      const node = table && inTableTree(el);
+      return Boolean(
+        node && !table.contains(node) && table.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+    };
+    const score = (el) => (closestDeep(el, PAGER_SELECTOR) ? 2 : 0) + (follows(el) ? 1 : 0);
+    let best = null;
+    for (const el of matches) if (!best || score(el) > score(best)) best = el;
+    return best;
+  }
+
+  function describe(el) {
+    if (!el) return '';
+    const label = clean(labelOf(el)).slice(0, 40);
+    const cls = clean(el.getAttribute('class')).split(' ').slice(0, 3).join('.');
+    return `${el.tagName.toLowerCase()}${cls ? `.${cls}` : ''}${label ? ` "${label}"` : ''}`;
+  }
+
+  function nextTarget() {
+    const el = findNextControl();
+    if (!el) return { ok: false };
+    el.scrollIntoView({ block: 'center' });
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    const hit = rect.width && rect.height ? document.elementFromPoint(x, y) : null;
+    const reachable = Boolean(hit && (el.contains(hit) || hit.contains(el) || closestDeep(hit, 'a, button') === el));
+    return { ok: true, x, y, reachable, description: describe(el) };
   }
 
   function goNextPage() {
     const el = findNextControl();
     if (!el) return { ok: false };
     el.scrollIntoView({ block: 'center' });
-    el.click();
-    return { ok: true };
+    const inner = el.shadowRoot && el.shadowRoot.querySelector('button, a');
+    (inner || el).click();
+    return { ok: true, description: describe(el) };
   }
 
   function pageState() {
@@ -454,8 +533,13 @@
     const links = deepQueryAll(document, LINK_SELECTOR)
       .map((el) => el.getAttribute('href'))
       .join('|');
-    const agreements = scanAgreementTable({ register: false }).length;
-    return { signature: `${links}#${rows.join('\n')}`, rows: rows.length, agreements };
+    const agreementRows = scanAgreementTable({ register: false });
+    return {
+      signature: `${links}#${rows.join('\n')}`,
+      rows: rows.length,
+      agreements: agreementRows.length,
+      agreementKey: agreementRows.map((r) => r.agreementId || r.name).join('|'),
+    };
   }
 
   function signature() {
@@ -466,6 +550,7 @@
     scan,
     clickItem,
     goNextPage,
+    nextTarget,
     signature,
     pageState,
     modalState,

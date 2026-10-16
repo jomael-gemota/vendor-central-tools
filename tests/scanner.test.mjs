@@ -205,7 +205,72 @@ test('recognises Amazon-style "Next →" pagination and stops when it is disable
 
 test('page state counts agreement rows without registering them', () => {
   const api = inject(load(AGREEMENTS));
-  assert.equal(api.pageState().agreements, 2);
+  const state = api.pageState();
+  assert.equal(state.agreements, 2);
+  assert.equal(state.agreementKey, '114968885|114490565');
+});
+
+test('clicks the Next control next to the Agreements table, not an unrelated one earlier on the page', () => {
+  const window = load(`
+    <div class="carousel"><button id="promo-next">Next</button></div>
+    <section id="agreements">${AGREEMENTS}
+      <ul class="a-pagination"><li class="a-selected">1</li><li class="a-last"><a href="#" id="table-next">Next→</a></li></ul>
+    </section>`);
+  const clicked = [];
+  for (const id of ['promo-next', 'table-next']) {
+    window.document.getElementById(id).addEventListener('click', () => clicked.push(id));
+  }
+  const result = inject(window).goNextPage();
+  assert.equal(result.ok, true);
+  assert.deepEqual(clicked, ['table-next']);
+  assert.match(result.description, /Next/);
+});
+
+test('prefers the pager after the table when an unrelated Next shares the same container', () => {
+  const window = load(`<main>
+    <div class="banner"><span>Tip 1 of 3</span><button id="tip-next">Next</button></div>
+    ${AGREEMENTS}
+    <ul class="a-pagination"><li class="a-selected">1</li><li class="a-last"><a href="#" id="table-next">Next→</a></li></ul>
+  </main>`);
+  const clicked = [];
+  for (const id of ['tip-next', 'table-next']) {
+    window.document.getElementById(id).addEventListener('click', () => clicked.push(id));
+  }
+  inject(window).goNextPage();
+  assert.deepEqual(clicked, ['table-next']);
+});
+
+test('treats a pager with a disabled Next as the last page even if another Next is enabled', () => {
+  const window = load(`<main>
+    <div class="banner"><button id="tip-next">Next</button></div>
+    ${AGREEMENTS}
+    <ul class="a-pagination"><li class="a-selected">3</li><li class="a-disabled a-last">Next→</li></ul>
+  </main>`);
+  let clicked = 0;
+  window.document.getElementById('tip-next').addEventListener('click', () => clicked++);
+  assert.equal(inject(window).goNextPage().ok, false);
+  assert.equal(clicked, 0);
+});
+
+test('falls back to the next page number when the pager has no Next control', () => {
+  const window = load(`<section>${AGREEMENTS}
+    <nav class="pagination"><a href="#" aria-current="page">1</a><a href="#" id="p2">2</a><a href="#">3</a></nav></section>`);
+  let clicked = 0;
+  window.document.getElementById('p2').addEventListener('click', () => clicked++);
+  assert.equal(inject(window).goNextPage().ok, true);
+  assert.equal(clicked, 1);
+});
+
+test('clicks a Katal-style chevron inside a pagination shadow root', () => {
+  const window = load(`<section id="s">${AGREEMENTS}</section>`);
+  const host = window.document.createElement('kat-pagination');
+  const root = host.attachShadow({ mode: 'open' });
+  root.innerHTML = '<span part="pagination-nav-left" class="nav">‹</span><span part="pagination-nav-right" class="nav" id="right"></span>';
+  window.document.getElementById('s').append(host);
+  let clicked = 0;
+  root.getElementById('right').addEventListener('click', () => clicked++);
+  assert.equal(inject(window).goNextPage().ok, true);
+  assert.equal(clicked, 1);
 });
 
 test('injecting twice keeps a single instance', () => {
