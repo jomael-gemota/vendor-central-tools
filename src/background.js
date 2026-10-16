@@ -119,12 +119,44 @@ async function fetchAsBase64(url) {
   }
 }
 
-function installBlobKeeper() {
-  if (globalThis.__vcaeBlobKeeper) return true;
-  globalThis.__vcaeBlobKeeper = true;
-  const revoke = URL.revokeObjectURL.bind(URL);
-  URL.revokeObjectURL = (url) => setTimeout(() => revoke(url), 120000);
+// Runs in the page's main world. While armed, anchor-based downloads (the usual
+// "create <a download>, click it" pattern) are recorded instead of handed to
+// Chrome, which would otherwise block repeated page-initiated downloads.
+function armDownloadCatcher(armed) {
+  const w = globalThis;
+  if (!w.__vcaeCatcher) {
+    w.__vcaeCatcher = { armed: false, caught: null };
+    const revoke = URL.revokeObjectURL.bind(URL);
+    URL.revokeObjectURL = (url) => setTimeout(() => revoke(url), 120000);
+    const isFileLink = (a) => a && a.href && (a.hasAttribute('download') || /^blob:/i.test(a.href));
+    const nativeClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function click() {
+      if (w.__vcaeCatcher.armed && isFileLink(this)) {
+        w.__vcaeCatcher.caught = this.href;
+        return;
+      }
+      return nativeClick.call(this);
+    };
+    document.addEventListener(
+      'click',
+      (event) => {
+        if (!w.__vcaeCatcher.armed) return;
+        const a = event.composedPath().find((n) => n instanceof HTMLAnchorElement);
+        if (isFileLink(a)) {
+          event.preventDefault();
+          w.__vcaeCatcher.caught = a.href;
+        }
+      },
+      true,
+    );
+  }
+  w.__vcaeCatcher.armed = armed;
+  w.__vcaeCatcher.caught = null;
   return true;
+}
+
+function readCaughtDownload() {
+  return (globalThis.__vcaeCatcher && globalThis.__vcaeCatcher.caught) || '';
 }
 
 function isPdf(base64) {
@@ -202,7 +234,15 @@ function waitForClickResult(tabId, filename, mode) {
       chrome.tabs.onUpdated.addListener(onUpdated);
     };
 
-    const timer = setTimeout(() => finish({ ok: false, error: 'No download started after clicking' }), CLICK_CAPTURE_MS);
+    const timer = setTimeout(
+      () =>
+        finish({
+          ok: false,
+          error:
+            'No download started after clicking. If Chrome asked to "download multiple files", click Allow and run again.',
+        }),
+      CLICK_CAPTURE_MS,
+    );
     chrome.tabs.onCreated.addListener(onTabCreated);
     pendingClick = { filename, finish };
     if (mode === 'zip') chrome.downloads.onCreated.addListener(captureClickDownload);
@@ -234,17 +274,28 @@ function captureClickDownload(item) {
 }
 
 async function clickAndWait(tabId, item, filename, mode) {
-  if (mode === 'zip') {
-    await runInFrames(tabId, installBlobKeeper, [], [item.frameId], 'MAIN').catch(() => {});
-  }
+  const frames = [item.frameId];
+  const zip = mode === 'zip';
+  if (zip) await runInFrames(tabId, armDownloadCatcher, [true], frames, 'MAIN').catch(() => {});
   const waiter = waitForClickResult(tabId, filename, mode);
-  const [clicked] = await runInFrames(tabId, (id) => globalThis.__vcAgreementExtractor.clickItem(id), [item.id], [item.frameId]);
+  const [clicked] = await runInFrames(tabId, (id) => globalThis.__vcAgreementExtractor.clickItem(id), [item.id], frames);
   if (!clicked || !clicked.result.ok) {
     if (pendingClick) pendingClick.finish({ ok: false });
     await waiter;
+    if (zip) await runInFrames(tabId, armDownloadCatcher, [false], frames, 'MAIN').catch(() => {});
     return { ok: false, error: (clicked && clicked.result.error) || 'Could not click element' };
   }
-  return waiter;
+
+  let settled = false;
+  waiter.then(() => (settled = true));
+  while (zip && !settled) {
+    await sleep(250);
+    const [caught] = await runInFrames(tabId, readCaughtDownload, [], frames, 'MAIN').catch(() => []);
+    if (caught && caught.result && pendingClick) pendingClick.finish({ ok: true, via: 'captured', url: caught.result });
+  }
+  const result = await waiter;
+  if (zip) await runInFrames(tabId, armDownloadCatcher, [false], frames, 'MAIN').catch(() => {});
+  return result;
 }
 
 async function saveItemAsFile(tabId, item, folder) {
