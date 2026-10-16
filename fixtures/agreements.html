@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Finance - Agreements | Vendor Central (mock)</title>
+    <style>
+      body { font: 14px system-ui, sans-serif; margin: 0; background: #f2f3f3; color: #16191f; }
+      header { background: #232f3e; color: #fff; padding: 12px 24px; }
+      nav a { color: #fff; margin-right: 16px; }
+      main { padding: 24px; }
+      table { border-collapse: collapse; width: 100%; background: #fff; }
+      th, td { border-bottom: 1px solid #ddd; padding: 10px; text-align: left; }
+      .pager { margin-top: 16px; display: flex; gap: 8px; align-items: center; }
+      .banner { background: #fff7e6; padding: 8px 12px; margin-bottom: 12px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <nav aria-label="Main">
+        <a href="/vcnext/finance">Payments</a>
+        <a href="/vcnext/finance#agreements">Agreements</a>
+        <a href="/help">Help</a>
+      </nav>
+    </header>
+    <main>
+      <div class="banner">Mock page for local testing of the extension. Not affiliated with Amazon.</div>
+      <h1>Agreements</h1>
+      <button id="export" type="button">Export to CSV</button>
+      <table>
+        <thead>
+          <tr><th>Agreement ID</th><th>Agreement title</th><th>Status</th><th>Start date</th><th>Action</th></tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <div class="pager">
+        <button id="prev" type="button" aria-label="Previous page">‹</button>
+        <span id="page-label"></span>
+        <button id="next" type="button" aria-label="Next page">›</button>
+      </div>
+    </main>
+
+    <script>
+      class KatLink extends HTMLElement {
+        connectedCallback() {
+          if (this.shadowRoot) return;
+          const root = this.attachShadow({ mode: 'open' });
+          const a = document.createElement('a');
+          a.href = this.getAttribute('href');
+          a.textContent = this.getAttribute('label') || 'Link';
+          root.append(a);
+        }
+      }
+      class KatButton extends HTMLElement {
+        connectedCallback() {
+          if (this.shadowRoot) return;
+          const root = this.attachShadow({ mode: 'open' });
+          const b = document.createElement('button');
+          b.textContent = this.getAttribute('label') || 'Button';
+          root.append(b);
+        }
+      }
+      customElements.define('kat-link', KatLink);
+      customElements.define('kat-button', KatButton);
+
+      const pages = [
+        [
+          ['AGR-1001', 'Co-op Marketing Agreement 2026', 'Active', '2026-01-01', 'link'],
+          ['AGR-1002', 'Freight Allowance Terms', 'Active', '2026-02-15', 'kat-link'],
+          ['AGR-1003', 'Damage Allowance Agreement', 'Expired', '2025-03-01', 'button'],
+        ],
+        [
+          ['AGR-1004', 'Price Protection Agreement', 'Active', '2026-04-10', 'kat-link'],
+          ['AGR-1005', 'Vendor Terms Amendment', 'Pending', '2026-06-01', 'link'],
+        ],
+      ];
+      let page = 0;
+
+      function triggerDownload(id) {
+        setTimeout(() => {
+          const a = document.createElement('a');
+          a.href = `/files/${id}.pdf`;
+          a.download = `${id}.pdf`;
+          document.body.append(a);
+          a.click();
+          a.remove();
+        }, 300);
+      }
+
+      function render() {
+        const tbody = document.getElementById('rows');
+        tbody.replaceChildren();
+        for (const [id, title, status, start, kind] of pages[page]) {
+          const tr = document.createElement('tr');
+          for (const text of [id, title, status, start]) {
+            const td = document.createElement('td');
+            td.textContent = text;
+            tr.append(td);
+          }
+          const action = document.createElement('td');
+          if (kind === 'link') {
+            const a = document.createElement('a');
+            a.href = `/files/${id}.pdf`;
+            a.textContent = 'Download PDF';
+            action.append(a);
+          } else if (kind === 'kat-link') {
+            const k = document.createElement('kat-link');
+            k.setAttribute('href', `/api/agreements/${id}/document?format=pdf`);
+            k.setAttribute('label', 'View agreement');
+            action.append(k);
+          } else {
+            const k = document.createElement('kat-button');
+            k.setAttribute('label', 'Download');
+            k.addEventListener('click', () => triggerDownload(id));
+            action.append(k);
+          }
+          tr.append(action);
+          tbody.append(tr);
+        }
+        document.getElementById('page-label').textContent = `Page ${page + 1} of ${pages.length}`;
+        document.getElementById('prev').disabled = page === 0;
+        document.getElementById('next').disabled = page === pages.length - 1;
+      }
+
+      document.getElementById('next').addEventListener('click', () => {
+        document.getElementById('rows').replaceChildren();
+        setTimeout(() => { page = Math.min(page + 1, pages.length - 1); render(); }, 600);
+      });
+      document.getElementById('prev').addEventListener('click', () => {
+        page = Math.max(page - 1, 0);
+        render();
+      });
+      render();
+    </script>
+  </body>
+</html>
