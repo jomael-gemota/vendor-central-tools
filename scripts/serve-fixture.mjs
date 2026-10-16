@@ -41,6 +41,15 @@ createServer(async (req, res) => {
     res.end(pdfFor(id));
     return;
   }
+  if (url.pathname === '/vcnext/notifications') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(
+      '<!doctype html><body style="margin:0;font:13px sans-serif"><div role="button" tabindex="0" ' +
+        'style="padding:8px;border:1px solid #c40000;border-radius:4px;cursor:pointer">' +
+        '<b>Review Co-op agreements</b> <span>CRITICAL</span> <span>2 agreements await acceptance</span></div></body>',
+    );
+    return;
+  }
   if (url.pathname === '/' || url.pathname.startsWith('/vcnext/finance')) {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(await readFile(fixture));
