@@ -1,0 +1,20 @@
+{
+  "name": "vendor-central-agreement-extractor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Chrome extension that bulk-downloads PDF agreements from an open Amazon Vendor Central page.",
+  "type": "module",
+  "scripts": {
+    "lint": "eslint .",
+    "test": "node --test tests/*.test.mjs",
+    "validate": "node scripts/validate-manifest.mjs",
+    "check": "npm run lint && npm run test && npm run validate",
+    "fixture": "node scripts/serve-fixture.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.14.0",
+    "eslint": "^9.14.0",
+    "globals": "^15.12.0",
+    "jsdom": "^25.0.1"
+  }
+}

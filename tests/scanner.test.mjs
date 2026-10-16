@@ -1,0 +1,118 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { JSDOM } from 'jsdom';
+
+const scannerSource = readFileSync(new URL('../src/content/scanner.js', import.meta.url), 'utf8');
+
+function load(html, url = 'https://vendorcentral.amazon.com/vcnext/finance') {
+  const dom = new JSDOM(html, { url, runScripts: 'outside-only' });
+  const { window } = dom;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  return window;
+}
+
+function inject(window) {
+  window.eval(scannerSource);
+  const api = window.__vcAgreementExtractor;
+  const plain = (fn) => (...args) => JSON.parse(JSON.stringify(fn(...args)));
+  return { raw: api, scan: plain(api.scan), clickItem: plain(api.clickItem), goNextPage: plain(api.goNextPage) };
+}
+
+function addShadowLink(window, parent, href, label) {
+  const host = window.document.createElement('kat-link');
+  host.setAttribute('href', href);
+  host.setAttribute('label', label);
+  const a = window.document.createElement('a');
+  a.href = href;
+  a.textContent = label;
+  host.attachShadow({ mode: 'open' }).append(a);
+  parent.append(host);
+  return host;
+}
+
+const TABLE = `
+  <nav><a href="/vcnext/finance">Payments</a><a href="/help">Help</a></nav>
+  <button>Export to CSV</button>
+  <table><tbody>
+    <tr><td>AGR-1</td><td>Co-op Agreement</td><td>Active</td><td><a href="/files/AGR-1.pdf">Download PDF</a></td></tr>
+    <tr><td>AGR-2</td><td>Freight Terms</td><td>Active</td><td id="shadow-cell"></td></tr>
+    <tr><td>AGR-3</td><td>Damage Allowance</td><td>Expired</td><td><button id="btn3">Download</button></td></tr>
+  </tbody></table>`;
+
+test('finds PDF links, shadow DOM links and download buttons, ignoring nav and CSV export', () => {
+  const window = load(TABLE);
+  addShadowLink(window, window.document.getElementById('shadow-cell'), '/api/agreements/AGR-2/document?format=pdf', 'View agreement');
+  const { items } = inject(window).scan();
+
+  assert.equal(items.length, 3);
+  assert.deepEqual(
+    items.map((i) => [i.kind, i.name]),
+    [
+      ['link', 'AGR-1 - Co-op Agreement - Active'],
+      ['link', 'AGR-2 - Freight Terms - Active'],
+      ['click', 'AGR-3 - Damage Allowance - Expired'],
+    ],
+  );
+  assert.equal(items[0].url, 'https://vendorcentral.amazon.com/files/AGR-1.pdf');
+  assert.equal(items[1].url, 'https://vendorcentral.amazon.com/api/agreements/AGR-2/document?format=pdf');
+});
+
+test('de-duplicates repeated URLs', () => {
+  const window = load('<a href="/a.pdf">Agreement A</a><a href="/a.pdf">PDF</a>');
+  const { items } = inject(window).scan();
+  assert.equal(items.length, 1);
+  assert.equal(items[0].name, 'Agreement A');
+});
+
+test('falls back to the URL file name when there is no row or useful label', () => {
+  const window = load('<a href="/docs/Master-Vendor-Agreement.pdf">PDF</a>');
+  const { items } = inject(window).scan();
+  assert.equal(items[0].name, 'Master-Vendor-Agreement');
+});
+
+test('custom selector forces matches and can replace auto-detection', () => {
+  const window = load('<span class="doc" data-x="1">AGR-9</span><a href="/x.pdf">Download</a>');
+  const api = inject(window);
+  const only = api.scan({ customSelector: '.doc', customOnly: true }).items;
+  assert.equal(only.length, 1);
+  assert.equal(only[0].kind, 'click');
+
+  const both = api.scan({ customSelector: '.doc' }).items;
+  assert.equal(both.length, 2);
+});
+
+test('reports an invalid custom selector', () => {
+  const window = load('<a href="/x.pdf">Download</a>');
+  const res = inject(window).scan({ customSelector: 'a[' });
+  assert.match(res.error, /Invalid CSS selector/);
+});
+
+test('clickItem clicks the registered element (inner shadow button for hosts)', () => {
+  const window = load(TABLE);
+  const api = inject(window);
+  let clicked = 0;
+  window.document.getElementById('btn3').addEventListener('click', () => clicked++);
+  const item = api.scan().items.find((i) => i.kind === 'click');
+  assert.deepEqual(api.clickItem(item.id), { ok: true });
+  assert.equal(clicked, 1);
+  assert.equal(api.clickItem('missing').ok, false);
+});
+
+test('goNextPage clicks an enabled Next control and skips disabled ones', () => {
+  const window = load('<div class="pagination"><button aria-label="Next page" id="n">›</button></div>');
+  const api = inject(window);
+  let clicked = 0;
+  const next = window.document.getElementById('n');
+  next.addEventListener('click', () => clicked++);
+  assert.equal(api.goNextPage().ok, true);
+  assert.equal(clicked, 1);
+  next.disabled = true;
+  assert.equal(api.goNextPage().ok, false);
+});
+
+test('injecting twice keeps a single instance', () => {
+  const window = load(TABLE);
+  const first = inject(window);
+  assert.equal(inject(window).raw, first.raw);
+});
