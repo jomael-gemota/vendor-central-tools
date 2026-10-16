@@ -38,10 +38,17 @@ When it finishes you get a single file in your Downloads folder:
 ```
 VendorCentral Agreements 2026-10-16.zip
 └── VendorCentral Agreements 2026-10-16/
-    ├── 114968885 - Halloween US Kitchen FLEXIBLE_ASIN_BASED LENK9 2026-10-17 to 2026-10-29 USD.pdf
-    ├── 114490565 - PBDD Batch 2 US Kitchen FLEXIBLE_ASIN_BASED LENK9 2026-10-06 to 2026-10-07 USD.pdf
-    └── … one PDF per agreement, from every page
+    ├── Page 01/
+    │   ├── 114968885 - Halloween US Kitchen FLEXIBLE_ASIN_BASED LENK9 2026-10-17 to 2026-10-29 USD.pdf
+    │   └── 114490565 - PBDD Batch 2 US Kitchen FLEXIBLE_ASIN_BASED LENK9 2026-10-06 to 2026-10-07 USD.pdf
+    ├── Page 02/
+    │   └── …
+    └── … one folder per table page, one PDF per agreement
 ```
+
+Each log line shows the page folder, for example `Added Page 47/77098550 - …`, so a failure
+in the log tells you which page folder to check. An agreement that fails is retried once
+before the extension moves to the next page.
 
 > **About the "started debugging this browser" bar:** Chrome shows this bar while the
 > extension is turning Print output into PDFs. It's expected and goes away when the run ends.
