@@ -20,6 +20,7 @@ const referenced = [
   'src/lib/zip.js',
 ].filter(Boolean);
 
+if (!manifest.permissions?.includes('debugger')) errors.push('"debugger" permission is required to print agreements to PDF');
 if (!manifest.permissions?.includes('offscreen')) errors.push('"offscreen" permission is required for ZIP output');
 
 for (const file of referenced) {

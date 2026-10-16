@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Vendor Central Agreement PDF Extractor",
   "short_name": "VC Agreements",
-  "version": "1.1.0",
-  "description": "Download every PDF agreement from every page of the Amazon Vendor Central table you have open, bundled into one ZIP.",
+  "version": "1.2.0",
+  "description": "Open every agreement on every page of the Vendor Central Agreements table, save its Print view as PDF, and bundle them into one ZIP.",
   "minimum_chrome_version": "116",
   "permissions": [
     "activeTab",
@@ -11,7 +11,8 @@
     "downloads",
     "storage",
     "tabs",
-    "offscreen"
+    "offscreen",
+    "debugger"
   ],
   "host_permissions": [
     "https://vendorcentral.amazon.com/*",

@@ -298,7 +298,286 @@ async function clickAndWait(tabId, item, filename, mode) {
   return result;
 }
 
+// Runs in the page's main world (every frame). While armed, print() on this
+// window, on same-origin iframes and on windows it opens is recorded instead of
+// opening Chrome's print dialog. Non-top windows also keep an HTML snapshot,
+// because they can only be reproduced by re-rendering that markup.
+function armPrintCatcher(armed) {
+  const w = globalThis;
+  const kindHere = w === w.top ? 'top' : 'frame';
+  const snapshot = (win) => {
+    try {
+      const doc = win.document;
+      const clone = doc.documentElement.cloneNode(true);
+      clone.querySelectorAll('script').forEach((s) => s.remove());
+      const live = doc.querySelectorAll('input, textarea, select');
+      clone.querySelectorAll('input, textarea, select').forEach((el, i) => {
+        const src = live[i];
+        if (!src) return;
+        if (el.tagName === 'TEXTAREA') el.textContent = src.value;
+        else if (el.tagName === 'SELECT') [...el.options].forEach((o, j) => (o.selected = src.options[j]?.selected));
+        else if (/checkbox|radio/i.test(src.type)) el.toggleAttribute('checked', src.checked);
+        else el.setAttribute('value', src.value);
+      });
+      let head = clone.querySelector('head');
+      if (!head) {
+        head = doc.createElement('head');
+        clone.prepend(head);
+      }
+      if (!head.querySelector('base')) {
+        const base = doc.createElement('base');
+        base.href = doc.baseURI && !/^about:/.test(doc.baseURI) ? doc.baseURI : w.location.href;
+        head.prepend(base);
+      }
+      return `<!DOCTYPE html>${clone.outerHTML}`;
+    } catch {
+      return '';
+    }
+  };
+  const patch = (win, kind) => {
+    try {
+      if (!win || win.__vcaePrintPatched) return;
+      win.__vcaePrintPatched = true;
+      const original = win.print;
+      win.print = function print() {
+        if (!w.__vcaePrint || !w.__vcaePrint.armed) return original.call(win);
+        w.__vcaePrint.caught = { kind, html: kind === 'top' ? '' : snapshot(win) };
+      };
+    } catch {
+      // Cross-origin window: its print() cannot be intercepted.
+    }
+  };
+
+  if (!w.__vcaePrint) {
+    w.__vcaePrint = { armed: false, caught: null };
+    patch(w, kindHere);
+    const nativeOpen = w.open;
+    w.open = function open(...args) {
+      const popup = nativeOpen.apply(this, args);
+      if (w.__vcaePrint.armed && popup) patch(popup, 'popup');
+      return popup;
+    };
+    const desc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow');
+    if (desc && desc.get) {
+      Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get() {
+          const cw = desc.get.call(this);
+          if (cw && w.__vcaePrint.armed) patch(cw, 'frame');
+          return cw;
+        },
+      });
+    }
+  }
+  w.__vcaePrint.armed = armed;
+  w.__vcaePrint.caught = null;
+  return true;
+}
+
+function readCaughtPrint() {
+  return (globalThis.__vcaePrint && globalThis.__vcaePrint.caught) || '';
+}
+
+const debuggerTabs = new Set();
+let debuggerStoppedByUser = false;
+
+chrome.debugger.onDetach.addListener((source, reason) => {
+  debuggerTabs.delete(source.tabId);
+  if (reason === 'canceled_by_user') {
+    debuggerStoppedByUser = true;
+    cancelRequested = true;
+  }
+});
+
+async function attachDebugger(tabId) {
+  if (debuggerTabs.has(tabId)) return;
+  await chrome.debugger.attach({ tabId }, '1.3');
+  debuggerTabs.add(tabId);
+}
+
+async function detachDebugger(tabId) {
+  if (!debuggerTabs.has(tabId)) return;
+  debuggerTabs.delete(tabId);
+  await chrome.debugger.detach({ tabId }).catch(() => {});
+}
+
+const cdp = (tabId, method, params = {}) => chrome.debugger.sendCommand({ tabId }, method, params);
+
+async function printTabToPdf(tabId) {
+  await attachDebugger(tabId);
+  const { data } = await cdp(tabId, 'Page.printToPDF', { printBackground: true, preferCSSPageSize: true });
+  return data;
+}
+
+const WAIT_FOR_ASSETS = `new Promise((done) => {
+  const images = [...document.images].filter((img) => !img.complete)
+    .map((img) => new Promise((r) => { img.onload = img.onerror = r; }));
+  const fonts = document.fonts ? document.fonts.ready : Promise.resolve();
+  Promise.race([Promise.all([fonts, ...images]), new Promise((r) => setTimeout(r, 5000))])
+    .then(() => setTimeout(done, 300));
+})`;
+
+async function printHtmlToPdf(html) {
+  const tab = await chrome.tabs.create({ url: 'about:blank', active: false });
+  try {
+    await attachDebugger(tab.id);
+    await cdp(tab.id, 'Page.enable');
+    const { frameTree } = await cdp(tab.id, 'Page.getFrameTree');
+    await cdp(tab.id, 'Page.setDocumentContent', { frameId: frameTree.frame.id, html });
+    await cdp(tab.id, 'Runtime.evaluate', { expression: WAIT_FOR_ASSETS, awaitPromise: true });
+    const { data } = await cdp(tab.id, 'Page.printToPDF', { printBackground: true, preferCSSPageSize: true });
+    return data;
+  } finally {
+    await detachDebugger(tab.id);
+    await chrome.tabs.remove(tab.id).catch(() => {});
+  }
+}
+
+function waitForTabComplete(tabId, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, timeoutMs);
+    function done() {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      resolve();
+    }
+    function onUpdated(id, info) {
+      if (id === tabId && info.status === 'complete') done();
+    }
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.get(tabId).then((t) => t.status === 'complete' && done(), done);
+  });
+}
+
+async function modalState(tabId, frameId) {
+  const [res] = await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.modalState(), [], [frameId]);
+  return res ? res.result : { open: false, inModal: false, hasPrint: false, signature: '' };
+}
+
+async function waitForAgreementWindow(tabId, frameId) {
+  const deadline = Date.now() + 20000;
+  let last = null;
+  let stable = 0;
+  while (Date.now() < deadline) {
+    await sleep(350);
+    const state = await modalState(tabId, frameId).catch(() => null);
+    if (!state || !state.hasPrint) {
+      last = null;
+      stable = 0;
+      continue;
+    }
+    stable = state.signature === last ? stable + 1 : 0;
+    last = state.signature;
+    if (stable >= 2) return true;
+  }
+  return false;
+}
+
+async function closeAgreementWindow(tabId, frameId) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.closeModal(), [], [frameId]).catch(() => {});
+    for (let i = 0; i < 8; i++) {
+      await sleep(250);
+      const state = await modalState(tabId, frameId).catch(() => null);
+      if (state && !state.inModal) return true;
+    }
+    if (debuggerTabs.has(tabId)) {
+      for (const type of ['keyDown', 'keyUp']) {
+        await cdp(tabId, 'Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }).catch(() => {});
+      }
+    }
+  }
+  return false;
+}
+
+// A trusted mouse click (via the debugger) counts as a user gesture, so a Print
+// button that opens a print window is not stopped by Chrome's popup blocker.
+async function clickPrintButton(tabId, frameId) {
+  if (frameId === 0) {
+    const [target] = await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.printTarget(), [], [0]);
+    if (target && target.result.ok && target.result.reachable) {
+      await attachDebugger(tabId);
+      const { x, y } = target.result;
+      await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+      await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+      await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+      return;
+    }
+  }
+  const [printed] = await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.clickPrint(), [], [frameId]);
+  if (!printed || !printed.result.ok) throw new Error((printed && printed.result.error) || 'Could not click Print');
+}
+
+function watchForPopup(tabId) {
+  const watcher = { tabId: null, stop: () => chrome.tabs.onCreated.removeListener(onCreated) };
+  function onCreated(tab) {
+    if (tab.openerTabId === tabId && watcher.tabId === null) watcher.tabId = tab.id;
+  }
+  chrome.tabs.onCreated.addListener(onCreated);
+  return watcher;
+}
+
+async function printAgreement(tabId, item) {
+  const frames = [item.frameId];
+  await runInFrames(tabId, armPrintCatcher, [true], undefined, 'MAIN');
+
+  const [opened] = await runInFrames(tabId, (id) => globalThis.__vcAgreementExtractor.clickItem(id), [item.id], frames);
+  if (!opened || !opened.result.ok) return { ok: false, error: (opened && opened.result.error) || 'Could not click the title' };
+  if (!(await waitForAgreementWindow(tabId, item.frameId))) {
+    await closeAgreementWindow(tabId, item.frameId);
+    return { ok: false, error: 'The agreement window did not open (no Print button appeared).' };
+  }
+
+  const popup = watchForPopup(tabId);
+  let pdf = null;
+  let error = null;
+  try {
+    await clickPrintButton(tabId, item.frameId);
+
+    let caught = null;
+    for (let waited = 0; waited < 10000 && !caught && popup.tabId === null; waited += 250) {
+      await sleep(250);
+      const results = await runInFrames(tabId, readCaughtPrint, [], undefined, 'MAIN').catch(() => []);
+      caught = (results.find((r) => r.result) || {}).result || null;
+    }
+
+    if (caught && caught.kind === 'top') {
+      pdf = await printTabToPdf(tabId);
+    } else if (caught && caught.html) {
+      pdf = await printHtmlToPdf(caught.html);
+    } else if (popup.tabId !== null) {
+      await waitForTabComplete(popup.tabId);
+      await sleep(800);
+      const late = await runInFrames(tabId, readCaughtPrint, [], undefined, 'MAIN').catch(() => []);
+      const snap = (late.find((r) => r.result) || {}).result;
+      pdf = snap && snap.html ? await printHtmlToPdf(snap.html) : await printTabToPdf(popup.tabId);
+    } else {
+      throw new Error('Clicking Print did not start printing.');
+    }
+  } catch (err) {
+    error = err.message;
+  } finally {
+    popup.stop();
+    if (popup.tabId !== null) {
+      await detachDebugger(popup.tabId);
+      await chrome.tabs.remove(popup.tabId).catch(() => {});
+    }
+    await runInFrames(tabId, armPrintCatcher, [false], undefined, 'MAIN').catch(() => {});
+    await closeAgreementWindow(tabId, item.frameId);
+  }
+
+  if (error) return { ok: false, error };
+  if (!isPdf(pdf)) return { ok: false, error: 'Chrome did not produce a PDF for this agreement.' };
+  return { ok: true, base64: pdf, size: Math.floor((pdf.length * 3) / 4) };
+}
+
 async function saveItemAsFile(tabId, item, folder) {
+  if (item.kind === 'print') {
+    const result = await printAgreement(tabId, item);
+    if (!result.ok) return result;
+    return downloadUrl(`data:application/pdf;base64,${result.base64}`, `${folder}/${item.fileBase}.pdf`);
+  }
   const filename = `${folder}/${item.fileBase}`;
   if (item.kind === 'link' && item.url) return downloadUrl(item.url, `${filename}.pdf`);
   const result = await clickAndWait(tabId, item, filename, 'files');
@@ -310,6 +589,7 @@ async function saveItemAsFile(tabId, item, folder) {
 }
 
 async function collectItemForZip(tabId, item) {
+  if (item.kind === 'print') return printAgreement(tabId, item);
   let url = item.kind === 'link' ? item.url : null;
   let tabToClose = null;
   if (!url) {
@@ -368,7 +648,8 @@ async function waitForPageChange(tabId, before) {
     try {
       await injectScanner(tabId);
       const now = await pageState(tabId);
-      if (now.signature === before.signature || (before.rows > 0 && now.rows === 0)) {
+      const loading = (before.rows > 0 && now.rows === 0) || (before.agreements > 0 && now.agreements === 0);
+      if (now.signature === before.signature || loading) {
         last = null;
         stableReads = 0;
         continue;
@@ -389,11 +670,13 @@ async function pageState(tabId) {
   return {
     signature: states.map((r) => r.result.signature).join('||'),
     rows: states.reduce((n, r) => n + r.result.rows, 0),
+    agreements: states.reduce((n, r) => n + (r.result.agreements || 0), 0),
   };
 }
 
 async function startRun(tabId, selectedItems, options) {
   cancelRequested = false;
+  debuggerStoppedByUser = false;
   const zipMode = options.outputMode !== 'files';
   const folder = zipMode ? zipNameFor(options) : folderFor(options);
   await chrome.storage.session.set({
@@ -411,7 +694,8 @@ async function startRun(tabId, selectedItems, options) {
     },
   });
 
-  const handledUrls = new Set();
+  const handled = new Set();
+  const keyOf = (item) => item.url || (item.agreementId ? `agreement:${item.agreementId}` : null);
   const nameCounts = new Map();
   const seenPages = new Set();
   let total = 0;
@@ -431,7 +715,7 @@ async function startRun(tabId, selectedItems, options) {
 
     for (let page = 1; page <= MAX_PAGES; page++) {
       const fresh = uniqueNames(
-        items.filter((i) => !i.url || !handledUrls.has(i.url)),
+        items.filter((i) => !keyOf(i) || !handled.has(keyOf(i))),
         nameCounts,
       );
       total += fresh.length;
@@ -454,7 +738,7 @@ async function startRun(tabId, selectedItems, options) {
         } catch (err) {
           result = { ok: false, error: err.message };
         }
-        if (item.url) handledUrls.add(item.url);
+        if (keyOf(item)) handled.add(keyOf(item));
         if (result.ok) {
           done++;
           await logRun(`${zipMode ? 'Added' : 'Saved'} ${item.fileBase}`);
@@ -489,8 +773,12 @@ async function startRun(tabId, selectedItems, options) {
       items = await scanTab(tabId, options);
     }
   } catch (err) {
-    outcome = { status: err.message === 'Cancelled' ? 'cancelled' : 'error', error: err.message };
+    const message = debuggerStoppedByUser
+      ? 'Stopped because the "debugging this browser" bar was cancelled.'
+      : err.message;
+    outcome = { status: err.message === 'Cancelled' ? 'cancelled' : 'error', error: message };
   }
+  await detachDebugger(tabId);
 
   if (zipMode) {
     try {
