@@ -88,7 +88,11 @@ async function scanTab(tabId, options) {
   if (error) throw new Error(error);
   const seen = new Set();
   const items = [];
+  // Once a frame shows the Agreements table, other frames (notification banners,
+  // widgets) only contribute false matches.
+  const tableFound = results.some((r) => r.result.mode === 'print');
   for (const { frameId, result } of results) {
+    if (tableFound && result.mode !== 'print') continue;
     for (const item of result.items || []) {
       if (item.url && seen.has(item.url)) continue;
       if (item.url) seen.add(item.url);
@@ -538,7 +542,12 @@ async function printAgreement(tabId, item) {
   const frames = [item.frameId];
   await armPrintHook(tabId, true);
 
-  const [opened] = await runInFrames(tabId, (id) => globalThis.__vcAgreementExtractor.clickItem(id), [item.id], frames);
+  const [opened] = await runInFrames(
+    tabId,
+    (id, agreementId) => globalThis.__vcAgreementExtractor.clickItem(id, agreementId),
+    [item.id, item.agreementId || null],
+    frames,
+  );
   if (!opened || !opened.result.ok) return { ok: false, error: (opened && opened.result.error) || 'Could not click the title' };
   if (!(await waitForAgreementWindow(tabId, item.frameId))) {
     await closeAgreementWindow(tabId, item.frameId);
@@ -748,6 +757,10 @@ async function goToNextPage(tabId, page) {
   return { ...result, description: first.description, before };
 }
 
+function pageFolderName(page) {
+  return `Page ${String(page).padStart(2, '0')}`;
+}
+
 async function startRun(tabId, selectedItems, options) {
   cancelRequested = false;
   debuggerStoppedByUser = false;
@@ -770,7 +783,6 @@ async function startRun(tabId, selectedItems, options) {
 
   const handled = new Set();
   const keyOf = (item) => item.url || (item.agreementId ? `agreement:${item.agreementId}` : null);
-  const nameCounts = new Map();
   const seenPages = new Set();
   let total = 0;
   let done = 0;
@@ -787,41 +799,70 @@ async function startRun(tabId, selectedItems, options) {
     await injectScanner(tabId);
     seenPages.add(pageKey(await pageState(tabId)));
 
+    const processItem = async (item, pageFolder) => {
+      try {
+        if (zipMode) {
+          const result = await collectItemForZip(tabId, item);
+          if (result.ok) {
+            await zipCall({ type: 'zip-add', name: `${pageFolder}/${item.fileBase}.pdf`, base64: result.base64 });
+            zipBytes += result.size;
+          }
+          return result;
+        }
+        return await saveItemAsFile(tabId, item, pageFolder);
+      } catch (err) {
+        return { ok: false, error: err.message };
+      }
+    };
+
     for (let page = 1; page <= MAX_PAGES; page++) {
+      const pageFolder = options.allPages ? `${folder}/${pageFolderName(page)}` : folder;
+      const where = options.allPages ? `${pageFolderName(page)}/` : '';
       const fresh = uniqueNames(
         items.filter((i) => !keyOf(i) || !handled.has(keyOf(i))),
-        nameCounts,
+        new Map(),
       );
       total += fresh.length;
       await setRun({ total, page });
       if (options.allPages) await logRun(`Page ${page}: ${fresh.length} agreement(s) found`);
 
+      let retry = [];
       for (const item of fresh) {
         if (cancelRequested) throw new Error('Cancelled');
-        let result;
-        try {
-          if (zipMode) {
-            result = await collectItemForZip(tabId, item);
-            if (result.ok) {
-              await zipCall({ type: 'zip-add', name: `${folder}/${item.fileBase}.pdf`, base64: result.base64 });
-              zipBytes += result.size;
-            }
-          } else {
-            result = await saveItemAsFile(tabId, item, folder);
-          }
-        } catch (err) {
-          result = { ok: false, error: err.message };
-        }
-        if (keyOf(item)) handled.add(keyOf(item));
+        const result = await processItem(item, pageFolder);
         if (result.ok) {
+          if (keyOf(item)) handled.add(keyOf(item));
           done++;
-          await logRun(`${zipMode ? 'Added' : 'Saved'} ${item.fileBase}`);
+          await logRun(`${zipMode ? 'Added' : 'Saved'} ${where}${item.fileBase}`);
+          await setRun({ done, zipBytes });
         } else {
-          failed++;
-          await logRun(`Failed ${item.fileBase}: ${result.error}`, 'error');
+          retry.push({ item, error: result.error });
         }
-        await setRun({ done, failed, zipBytes });
         await sleep(Math.max(0, Number(options.delayMs) || 0));
+      }
+
+      // One more attempt against a fresh scan of the same page, so rows Vendor
+      // Central redrew mid-page are clicked through their new elements.
+      if (retry.length) {
+        await logRun(`Retrying ${retry.length} agreement(s) on page ${page}…`);
+        await closeAgreementWindow(tabId, retry[0].item.frameId).catch(() => {});
+        await sleep(1500);
+        const current = new Map((await scanTab(tabId, options).catch(() => [])).map((i) => [keyOf(i), i]));
+        for (const { item, error } of retry) {
+          if (cancelRequested) throw new Error('Cancelled');
+          const again = keyOf(item) && current.get(keyOf(item));
+          const result = again ? await processItem({ ...again, fileBase: item.fileBase }, pageFolder) : { ok: false, error };
+          if (result.ok) {
+            if (keyOf(item)) handled.add(keyOf(item));
+            done++;
+            await logRun(`${zipMode ? 'Added' : 'Saved'} ${where}${item.fileBase} (on retry)`);
+          } else {
+            failed++;
+            await logRun(`Failed ${where}${item.fileBase}: ${result.error}`, 'error');
+          }
+          await setRun({ done, failed, zipBytes });
+          await sleep(Math.max(0, Number(options.delayMs) || 0));
+        }
       }
 
       if (!options.allPages) break;
@@ -852,6 +893,10 @@ async function startRun(tabId, selectedItems, options) {
       ? 'Stopped because the "debugging this browser" bar was cancelled.'
       : err.message;
     outcome = { status: err.message === 'Cancelled' ? 'cancelled' : 'error', error: message };
+    await logRun(
+      outcome.status === 'cancelled' ? 'Stopped by you; saving what was collected.' : `Stopped: ${message}`,
+      'error',
+    );
   }
   await detachDebugger(tabId);
 
