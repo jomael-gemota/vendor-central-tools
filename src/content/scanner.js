@@ -406,8 +406,19 @@
     return { ok: true, method: 'escape' };
   }
 
-  function clickItem(id) {
-    const el = registry.get(id);
+  // Vendor Central sometimes redraws the table (after closing an agreement window,
+  // or on its own), which replaces every row element. Re-find the row by its ID.
+  function findAgreementLink(agreementId) {
+    const row = scanAgreementTable().find((r) => r.agreementId === agreementId);
+    return row ? registry.get(row.id) : null;
+  }
+
+  function clickItem(id, agreementId) {
+    let el = registry.get(id);
+    if ((!el || !el.isConnected) && agreementId) {
+      el = findAgreementLink(agreementId);
+      if (!el) return { ok: false, error: 'This agreement is no longer shown in the table.', missing: true };
+    }
     if (!el || !el.isConnected) return { ok: false, error: 'Element is no longer on the page. Rescan and try again.' };
     el.scrollIntoView({ block: 'center' });
     const inner = el.shadowRoot && el.shadowRoot.querySelector('button, a[href]');

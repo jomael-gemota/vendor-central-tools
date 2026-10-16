@@ -252,6 +252,22 @@ test('treats a pager with a disabled Next as the last page even if another Next 
   assert.equal(clicked, 0);
 });
 
+test('clicks a title by its Agreement ID after the table is redrawn', () => {
+  const window = load(AGREEMENTS);
+  const api = inject(window);
+  const [, second] = api.scan().items;
+  const tbody = window.document.querySelector('tbody');
+  tbody.replaceChildren(...[...tbody.children].map((tr) => tr.cloneNode(true)));
+  let clicked = '';
+  window.document.querySelectorAll('tbody a').forEach((a) =>
+    a.addEventListener('click', () => (clicked = a.textContent)),
+  );
+  assert.equal(api.clickItem(second.id).ok, false);
+  assert.equal(api.clickItem(second.id, second.agreementId).ok, true);
+  assert.equal(clicked, 'PBDD Batch 2 US Kitchen');
+  assert.equal(api.clickItem(second.id, '999').missing, true);
+});
+
 test('falls back to the next page number when the pager has no Next control', () => {
   const window = load(`<section>${AGREEMENTS}
     <nav class="pagination"><a href="#" aria-current="page">1</a><a href="#" id="p2">2</a><a href="#">3</a></nav></section>`);
