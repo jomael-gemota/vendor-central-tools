@@ -281,16 +281,17 @@
     return { ok: true };
   }
 
-  function signature() {
-    const rows = deepQueryAll(document, ROW_SELECTOR)
-      .slice(0, 100)
-      .map(deepText)
-      .join('\n');
+  function pageState() {
+    const rows = deepQueryAll(document, ROW_SELECTOR).slice(0, 200).map(deepText).filter(Boolean);
     const links = deepQueryAll(document, LINK_SELECTOR)
       .map((el) => el.getAttribute('href'))
       .join('|');
-    return `${links}#${rows}`;
+    return { signature: `${links}#${rows.join('\n')}`, rows: rows.length };
   }
 
-  globalThis.__vcAgreementExtractor = { scan, clickItem, goNextPage, signature, deepQueryAll };
+  function signature() {
+    return pageState().signature;
+  }
+
+  globalThis.__vcAgreementExtractor = { scan, clickItem, goNextPage, signature, pageState, deepQueryAll };
 })();

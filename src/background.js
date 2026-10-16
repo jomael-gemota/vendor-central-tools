@@ -306,27 +306,39 @@ async function saveZip(zipName) {
   return built;
 }
 
+// The table usually empties or shows a spinner between pages, so only accept a
+// state that has rows and has stayed identical for a few consecutive polls.
 async function waitForPageChange(tabId, before) {
   const deadline = Date.now() + PAGE_CHANGE_TIMEOUT_MS;
+  let last = null;
+  let stableReads = 0;
   while (Date.now() < deadline) {
-    await sleep(500);
+    await sleep(400);
     try {
       await injectScanner(tabId);
-      const now = await pageSignature(tabId);
-      if (now && now !== before) {
-        await sleep(400);
-        return now;
+      const now = await pageState(tabId);
+      if (now.signature === before.signature || (before.rows > 0 && now.rows === 0)) {
+        last = null;
+        stableReads = 0;
+        continue;
       }
+      stableReads = last === now.signature ? stableReads + 1 : 0;
+      last = now.signature;
+      if (stableReads >= 2) return now;
     } catch {
-      // Page may be mid-render; keep polling.
+      last = null;
+      stableReads = 0;
     }
   }
   return null;
 }
 
-async function pageSignature(tabId) {
-  const sigs = await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.signature());
-  return sigs.map((r) => r.result).join('||');
+async function pageState(tabId) {
+  const states = await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.pageState());
+  return {
+    signature: states.map((r) => r.result.signature).join('||'),
+    rows: states.reduce((n, r) => n + r.result.rows, 0),
+  };
 }
 
 async function startRun(tabId, selectedItems, options) {
@@ -364,7 +376,7 @@ async function startRun(tabId, selectedItems, options) {
       await zipCall({ type: 'zip-reset' });
     }
     await injectScanner(tabId);
-    seenPages.add(await pageSignature(tabId));
+    seenPages.add((await pageState(tabId)).signature);
 
     for (let page = 1; page <= MAX_PAGES; page++) {
       const fresh = uniqueNames(
@@ -405,7 +417,7 @@ async function startRun(tabId, selectedItems, options) {
 
       if (!options.allPages) break;
       if (cancelRequested) throw new Error('Cancelled');
-      const before = await pageSignature(tabId);
+      const before = await pageState(tabId);
       const moved = (await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.goNextPage())).some(
         (r) => r.result.ok,
       );
@@ -418,11 +430,11 @@ async function startRun(tabId, selectedItems, options) {
         await logRun('Next page did not load in time; stopping here.', 'error');
         break;
       }
-      if (seenPages.has(after)) {
+      if (seenPages.has(after.signature)) {
         await logRun(`Reached the last page (${page}).`);
         break;
       }
-      seenPages.add(after);
+      seenPages.add(after.signature);
       items = await scanTab(tabId, options);
     }
   } catch (err) {
