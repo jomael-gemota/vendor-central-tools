@@ -45,6 +45,10 @@
     <header><a href="/vcnext/finance">Payments</a><a href="/vcnext/finance#agreements">Agreements</a></header>
     <main>
       <div class="banner">Mock page for local testing of the extension. Not affiliated with Amazon.</div>
+      <div class="banner">
+        <table><tr><td>Last refreshed</td><td id="clock"></td></tr></table>
+        <span id="tip">Tip 1 of 3</span> <button type="button" id="tip-next">Next</button>
+      </div>
       <div class="toolbar">
         <span id="total">7 total agreements</span>
         <label>Sort by : <select><option>Effective date</option></select></label>
@@ -86,6 +90,13 @@
 
     <script>
       const savedOpen = window.open.bind(window);
+      // Unrelated widgets that keep changing, like the banners and timers on the real page.
+      setInterval(() => (document.getElementById('clock').textContent = new Date().toISOString()), 250);
+      let tip = 1;
+      document.getElementById('tip-next').addEventListener('click', () => {
+        tip = (tip % 3) + 1;
+        document.getElementById('tip').textContent = `Tip ${tip} of 3`;
+      });
       const pages = [
         [
           ['Halloween US Kitchen FLEXIBLE_ASIN_BASED LENK9 2026-10-17 to 2026-10-29 USD', '114968885', 'Oct 17, 2026', 'Oct 29, 2026', 'LENK9', 'Vendor-Funded Sales Discount', 'window'],
