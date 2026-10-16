@@ -27,9 +27,11 @@ No build step and no `npm install` are needed to use it.
    `<Agreement ID> - <Title>`, for example
    `114968885 - Halloween US Kitchen FLEXIBLE_ASIN_BASED LENK9 2026-10-17 to 2026-10-29 USD`.
 3. Click **Download all pages as ZIP**.
-4. Leave the Vendor Central tab in front while it works. For each agreement you'll see the
-   window open and close on its own. No print dialog appears; the PDF is created silently.
-   It then clicks **Next** and continues until the last page.
+4. Leave Chrome alone while it works. For each agreement you'll see the agreement window
+   open, the print tab (the "Promotional Allowance Agreement" page) open and close, and the
+   window close again. You never need to press Ctrl+P: the extension saves the print tab as a
+   PDF whether or not Chrome's print dialog shows up. It then clicks **Next** and continues
+   until the last page.
 
 When it finishes you get a single file in your Downloads folder:
 
@@ -72,13 +74,17 @@ again.
 2. **Open the agreement.** It clicks the title link, then waits until a dialog with a
    **Print** button is visible and its contents have stopped changing (so slow-loading
    agreements aren't printed half-loaded).
-3. **Print to PDF.** Just before clicking Print, the extension replaces `window.print()` in
-   the page, so Chrome's print dialog never opens. Print is clicked with a real mouse event,
-   so a print window it opens isn't blocked as a popup. Then:
-   - if the page printed itself, Chrome renders the tab with its print stylesheet
-     (`Page.printToPDF`). This is exactly what **Print → Save as PDF** would give you;
-   - if Print used a separate print window or a hidden frame, that document is captured and
-     rendered to PDF in a temporary background tab.
+3. **Print to PDF.** A small hook (`src/content/print-hook.js`) loads with every Vendor
+   Central page, before the page's own scripts. During a run it stops `print()` from opening
+   Chrome's print dialog. Print is clicked with a real mouse event, so the print tab it
+   opens isn't blocked as a popup. Then:
+   - **if Print opens a new tab** (Vendor Central's usual behaviour), the extension waits
+     until that tab's agreement content has finished loading and stopped changing, saves the
+     tab as a PDF (`Page.printToPDF`, the same output as **Save as PDF**), and closes it.
+     This works whether or not the tab ever asks to print, so no Ctrl+P is needed;
+   - if the page prints itself, the tab is rendered with its print stylesheet;
+   - if Print uses a hidden frame, that frame's document is rendered to PDF in a temporary
+     background tab.
 4. **Close and continue.** It clicks the window's close button (or presses Escape), then moves
    on to the next row, and to the next page after the last row.
 5. **Zip.** PDFs are assembled into one ZIP in a hidden extension page (`src/offscreen/`)
@@ -92,6 +98,8 @@ buttons. A custom CSS selector under Options can point it at specific links or b
 - **"The agreement window did not open (no Print button appeared)":** the title link didn't
   open a window with a Print button within 20 seconds. Check that clicking the title by hand
   opens it, then rerun.
+- **"The print tab stayed empty":** the tab Print opened had no content after 30 seconds.
+  Try that agreement by hand; if it's also blank there, Vendor Central is having trouble.
 - **"Clicking Print did not start printing":** Vendor Central's Print button behaved
   differently than expected. Please send the agreement window's HTML (right-click inside it
   → Inspect → copy the outer HTML of the dialog) so detection can be adjusted.
@@ -118,9 +126,11 @@ the manifest references exists. It does not run browser end-to-end tests.
 
 The mock page from `npm run fixture` copies the real table's columns, uses Amazon-style
 `Next →` pagination across 3 pages, and has title links that open an agreement window with
-Print and close buttons. Its Print button deliberately behaves three different ways (print
-the page with a print stylesheet, print a separate window, print a hidden frame) to exercise
-every capture path. Open it, click the extension icon, and run it like the real page.
+Print and close buttons. Its Print button deliberately behaves four different ways to exercise
+every capture path: open a print tab that calls `print()`, open a print tab that fills in
+after a delay and never calls `print()`, print the page with a print stylesheet, and print a
+hidden frame. The print tabs use a saved reference to `window.open` and contain a
+Promotional Allowance Agreement with a 16-row product table, like the real one. Open it, click the extension icon, and run it like the real page.
 
 ### Layout
 
@@ -128,11 +138,12 @@ every capture path. Open it, click the extension icon, and run it like the real 
 manifest.json             MV3 manifest
 src/background.js         Service worker: run loop, print capture, PDF rendering, pagination, ZIP
 src/content/scanner.js    Injected on demand: table/row detection, agreement window, Next page
+src/content/print-hook.js Main-world hook loaded at page start: suppresses print dialogs during a run
 src/popup/                Toolbar popup UI
 src/offscreen/            Hidden page that assembles the ZIP (service workers can't make blob URLs)
 src/lib/zip.js            Dependency-free ZIP writer
 fixtures/agreements.html  Mock Agreements page for manual testing
 scripts/                  Fixture server, packager and manifest validator
-tests/                    Scanner and ZIP unit tests
+tests/                    Scanner, print hook and ZIP unit tests
 design-log/               Design decisions
 ```
