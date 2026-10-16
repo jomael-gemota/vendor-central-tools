@@ -4,7 +4,8 @@ const OFFSCREEN_URL = 'src/offscreen/offscreen.html';
 const OPTIONS_KEY = 'optionsV2';
 const MAX_PAGES = 200;
 const CLICK_CAPTURE_MS = 12000;
-const PAGE_CHANGE_TIMEOUT_MS = 15000;
+const PAGE_CHANGE_TIMEOUT_MS = 30000;
+const NEXT_CLICK_WAIT_MS = 8000;
 
 const DEFAULT_OPTIONS = {
   folder: 'VendorCentral Agreements',
@@ -648,32 +649,46 @@ async function saveZip(zipName) {
   return built;
 }
 
+// When the Agreements table is found, only its agreement IDs decide whether the
+// page changed: the rest of Vendor Central (banners, timers, widgets) keeps
+// changing on its own and would otherwise never look "settled".
+function pageKey(state) {
+  return state.agreementKey || state.signature;
+}
+
 // The table usually empties or shows a spinner between pages, so only accept a
 // state that has rows and has stayed identical for a few consecutive polls.
-async function waitForPageChange(tabId, before) {
-  const deadline = Date.now() + PAGE_CHANGE_TIMEOUT_MS;
+// Returns { state } on success, or { timedOut, sameAsBefore } on failure.
+async function waitForPageChange(tabId, before, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  const beforeKey = pageKey(before);
   let last = null;
   let stableReads = 0;
+  let sameAsBefore = true;
   while (Date.now() < deadline) {
     await sleep(400);
     try {
       await injectScanner(tabId);
       const now = await pageState(tabId);
+      const key = pageKey(now);
       const loading = (before.rows > 0 && now.rows === 0) || (before.agreements > 0 && now.agreements === 0);
-      if (now.signature === before.signature || loading) {
+      if (key === beforeKey || loading) {
+        if (loading) sameAsBefore = false;
         last = null;
         stableReads = 0;
         continue;
       }
-      stableReads = last === now.signature ? stableReads + 1 : 0;
-      last = now.signature;
-      if (stableReads >= 2) return now;
+      sameAsBefore = false;
+      stableReads = last === key ? stableReads + 1 : 0;
+      last = key;
+      if (stableReads >= 2) return { state: now };
     } catch {
+      // The tab may be mid-navigation if Next does a full page load.
       last = null;
       stableReads = 0;
     }
   }
-  return null;
+  return { timedOut: true, sameAsBefore };
 }
 
 async function pageState(tabId) {
@@ -682,7 +697,55 @@ async function pageState(tabId) {
     signature: states.map((r) => r.result.signature).join('||'),
     rows: states.reduce((n, r) => n + r.result.rows, 0),
     agreements: states.reduce((n, r) => n + (r.result.agreements || 0), 0),
+    agreementKey: states
+      .map((r) => r.result.agreementKey || '')
+      .filter(Boolean)
+      .join('||'),
   };
+}
+
+// Prefer a trusted mouse click on the table's own Next control: some pagers
+// ignore synthetic element.click() calls.
+async function clickNextPage(tabId, { trusted }) {
+  if (trusted) {
+    const [target] = await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.nextTarget(), [], [0]).catch(
+      () => [],
+    );
+    if (target && target.result && target.result.ok && target.result.reachable) {
+      await attachDebugger(tabId);
+      const { x, y } = target.result;
+      const mouse = (params) => withTimeout(cdp(tabId, 'Input.dispatchMouseEvent', { x, y, ...params }), 4000, 'busy');
+      await mouse({ type: 'mouseMoved' }).catch(() => {});
+      await mouse({ type: 'mousePressed', button: 'left', clickCount: 1 }).catch(() => {});
+      await mouse({ type: 'mouseReleased', button: 'left', clickCount: 1 }).catch(() => {});
+      return { ok: true, description: target.result.description, method: 'mouse' };
+    }
+  }
+  const results = await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.goNextPage());
+  const hit = results.find((r) => r.result && r.result.ok);
+  return hit ? { ok: true, description: hit.result.description, method: 'script' } : { ok: false };
+}
+
+async function goToNextPage(tabId, page) {
+  const before = await pageState(tabId);
+  const first = await clickNextPage(tabId, { trusted: true });
+  if (!first.ok) return { last: true };
+  await logRun(`Opening page ${page + 1} (clicked ${first.description || 'Next'})…`);
+  let result = await waitForPageChange(tabId, before, NEXT_CLICK_WAIT_MS);
+  if (result.state) return result;
+
+  if (result.sameAsBefore) {
+    await injectScanner(tabId).catch(() => {});
+    const retry = await clickNextPage(tabId, { trusted: first.method !== 'mouse' });
+    if (!retry.ok) return { last: true };
+    await logRun(`Page ${page + 1} did not appear yet; clicking ${retry.description || 'Next'} again.`);
+    result = await waitForPageChange(tabId, before, PAGE_CHANGE_TIMEOUT_MS);
+    if (result.state) return result;
+  } else {
+    result = await waitForPageChange(tabId, before, PAGE_CHANGE_TIMEOUT_MS);
+    if (result.state) return result;
+  }
+  return { ...result, description: first.description, before };
 }
 
 async function startRun(tabId, selectedItems, options) {
@@ -722,7 +785,7 @@ async function startRun(tabId, selectedItems, options) {
       await zipCall({ type: 'zip-reset' });
     }
     await injectScanner(tabId);
-    seenPages.add((await pageState(tabId)).signature);
+    seenPages.add(pageKey(await pageState(tabId)));
 
     for (let page = 1; page <= MAX_PAGES; page++) {
       const fresh = uniqueNames(
@@ -763,24 +826,25 @@ async function startRun(tabId, selectedItems, options) {
 
       if (!options.allPages) break;
       if (cancelRequested) throw new Error('Cancelled');
-      const before = await pageState(tabId);
-      const moved = (await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.goNextPage())).some(
-        (r) => r.result.ok,
-      );
-      if (!moved) {
+      await injectScanner(tabId);
+      const next = await goToNextPage(tabId, page);
+      if (next.last) {
         await logRun(`Reached the last page (${page}).`);
         break;
       }
-      const after = await waitForPageChange(tabId, before);
-      if (!after) {
-        await logRun('Next page did not load in time; stopping here.', 'error');
+      if (!next.state) {
+        const detail = next.sameAsBefore
+          ? `the table still shows the same ${next.before.agreements} agreement(s) after clicking ${next.description || 'Next'}`
+          : 'the table never finished loading';
+        await logRun(`Page ${page + 1} did not load: ${detail}. Stopping here.`, 'error');
         break;
       }
-      if (seenPages.has(after.signature)) {
+      const key = pageKey(next.state);
+      if (seenPages.has(key)) {
         await logRun(`Reached the last page (${page}).`);
         break;
       }
-      seenPages.add(after.signature);
+      seenPages.add(key);
       items = await scanTab(tabId, options);
     }
   } catch (err) {
