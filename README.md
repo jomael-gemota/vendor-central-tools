@@ -60,7 +60,7 @@ again.
 | Option | What it does |
 | --- | --- |
 | Save everything as one ZIP file | On by default. Turn off to save loose PDFs into `Downloads/<name>/` instead. |
-| Go through every page | On by default. Clicks the table's **Next →**, waits for the new rows to finish loading, and continues until Next is disabled or the pages stop changing (up to 200 pages). Agreement IDs already collected are skipped. |
+| Go through every page | On by default. Clicks the **Next →** of the table's own pager (never an unrelated Next elsewhere on the page), waits until the table shows a new, stable set of agreement IDs, and continues until Next is disabled or the pages stop changing (up to 200 pages). Agreement IDs already collected are skipped. |
 | ZIP and folder name | Name of the ZIP and of the folder inside it. |
 | Add today's date | Appends `YYYY-MM-DD` so repeated runs don't overwrite each other. |
 | Delay between downloads | Pause between agreements so Vendor Central doesn't throttle you. |
@@ -103,8 +103,13 @@ buttons. A custom CSS selector under Options can point it at specific links or b
 - **"Clicking Print did not start printing":** Vendor Central's Print button behaved
   differently than expected. Please send the agreement window's HTML (right-click inside it
   → Inspect → copy the outer HTML of the dialog) so detection can be adjusted.
-- **It stopped before the last page:** the log says why. "Next page did not load in time"
-  means the table took more than 15 seconds to load.
+- **It stopped before the last page:** the log names the control it clicked, for example
+  `Opening page 2 (clicked a "Next→")…`. If it then says "the table still shows the same
+  agreements", that click didn't change the page (it clicks twice, once with a real mouse
+  click and once from the page script). Please send the pagination control's HTML
+  (right-click **Next** → Inspect → right-click the highlighted element → Copy → Copy
+  outerHTML) together with that log line. "The table never finished loading" means the new
+  rows took more than 30 seconds to appear.
 - **"Chrome does not allow extensions on this page":** you're on a `chrome://` page or the
   Web Store. Switch to the Vendor Central tab.
 - **The run stopped by itself:** the debugging bar was dismissed, or the tab was closed or
@@ -125,7 +130,8 @@ npm run package    # dist/vendor-central-agreement-extractor/ (load this) + a .z
 the manifest references exists. It does not run browser end-to-end tests.
 
 The mock page from `npm run fixture` copies the real table's columns, uses Amazon-style
-`Next →` pagination across 3 pages, and has title links that open an agreement window with
+`Next →` pagination across 3 pages, has an unrelated "Next" button and a ticking clock above
+the table (to make sure neither confuses pagination), and has title links that open an agreement window with
 Print and close buttons. Its Print button deliberately behaves four different ways to exercise
 every capture path: open a print tab that calls `print()`, open a print tab that fills in
 after a delay and never calls `print()`, print the page with a print stylesheet, and print a
