@@ -3,11 +3,13 @@ const $ = (id) => document.getElementById(id);
 const DEFAULTS = {
   folder: 'VendorCentral Agreements',
   datedSubfolder: true,
+  outputMode: 'zip',
   delayMs: 800,
   customSelector: '',
   customOnly: false,
-  allPages: false,
+  allPages: true,
 };
+const OPTIONS_KEY = 'optionsV2';
 
 const state = { tab: null, items: [], selected: new Set() };
 
@@ -25,21 +27,30 @@ function friendlyError(message) {
 }
 
 async function loadOptions() {
-  const { options } = await chrome.storage.local.get('options');
-  const o = { ...DEFAULTS, ...(options || {}) };
+  const stored = await chrome.storage.local.get(OPTIONS_KEY);
+  const o = { ...DEFAULTS, ...(stored[OPTIONS_KEY] || {}) };
+  $('opt-zip').checked = o.outputMode !== 'files';
   $('opt-folder').value = o.folder;
   $('opt-dated').checked = o.datedSubfolder;
   $('opt-delay').value = o.delayMs;
   $('opt-selector').value = o.customSelector;
   $('opt-custom-only').checked = o.customOnly;
   $('opt-all-pages').checked = o.allPages;
-  if (o.customSelector || o.allPages) $('options').open = true;
+  if (o.customSelector) $('options').open = true;
+  updateFolderLabel();
+}
+
+function updateFolderLabel() {
+  $('opt-folder-label').textContent = $('opt-zip').checked
+    ? 'ZIP and folder name'
+    : 'Download folder (inside your Downloads folder)';
 }
 
 function readOptions() {
   return {
     folder: $('opt-folder').value.trim() || DEFAULTS.folder,
     datedSubfolder: $('opt-dated').checked,
+    outputMode: $('opt-zip').checked ? 'zip' : 'files',
     delayMs: Math.max(0, Number($('opt-delay').value) || 0),
     customSelector: $('opt-selector').value.trim(),
     customOnly: $('opt-custom-only').checked,
@@ -48,7 +59,8 @@ function readOptions() {
 }
 
 async function saveOptions() {
-  await chrome.storage.local.set({ options: readOptions() });
+  await chrome.storage.local.set({ [OPTIONS_KEY]: readOptions() });
+  updateFolderLabel();
   updateDownloadButton();
 }
 
@@ -59,13 +71,11 @@ function send(message) {
 function updateDownloadButton(running = false) {
   const btn = $('download');
   const allPages = $('opt-all-pages').checked;
+  const zip = $('opt-zip').checked;
   const n = state.selected.size;
   btn.disabled = running || n === 0;
-  btn.textContent = running
-    ? 'Download in progress…'
-    : allPages
-      ? `Download ${n} + all following pages`
-      : `Download ${n} selected`;
+  const scope = allPages ? 'all pages' : `${n} selected`;
+  btn.textContent = running ? 'Download in progress…' : zip ? `Download ${scope} as ZIP` : `Download ${scope}`;
   $('count-label').textContent = `${state.items.length} found · ${n} selected`;
   $('select-all').checked = n > 0 && n === state.items.length;
   $('select-all').indeterminate = n > 0 && n < state.items.length;
@@ -155,18 +165,28 @@ function renderRun(run) {
     return;
   }
   panel.hidden = false;
-  const running = run.status === 'running';
+  const running = run.status === 'running' || run.status === 'zipping';
+  const zip = run.mode === 'zip';
   const titles = {
-    running: run.page > 1 ? `Downloading… (page ${run.page})` : 'Downloading…',
+    running: `${zip ? 'Collecting PDFs' : 'Downloading'}… (page ${run.page || 1})`,
+    zipping: 'Creating ZIP…',
     finished: run.failed ? 'Finished with some failures' : 'All done',
-    cancelled: 'Cancelled',
+    cancelled: run.zipFile ? 'Cancelled (partial ZIP saved)' : 'Cancelled',
     error: 'Stopped with an error',
   };
   $('progress-title').textContent = titles[run.status] || run.status;
   const processed = (run.done || 0) + (run.failed || 0);
-  $('progress-count').textContent = `${run.done || 0} saved${run.failed ? ` · ${run.failed} failed` : ''} / ${run.total || 0}`;
+  const verb = zip ? 'collected' : 'saved';
+  $('progress-count').textContent = `${run.done || 0} ${verb}${run.failed ? ` · ${run.failed} failed` : ''} / ${run.total || 0}`;
   $('bar-fill').style.width = run.total ? `${Math.round((processed / run.total) * 100)}%` : running ? '5%' : '100%';
-  $('progress-folder').textContent = run.folder ? `Saving to Downloads/${run.folder}` : '';
+  const sizeMb = run.zipBytes ? ` (${(run.zipBytes / 1048576).toFixed(1)} MB)` : '';
+  $('progress-folder').textContent = zip
+    ? run.zipFile
+      ? `Saved to Downloads/${run.zipFile}${sizeMb}`
+      : `Will save Downloads/${run.folder}.zip${sizeMb}`
+    : run.folder
+      ? `Saving to Downloads/${run.folder}`
+      : '';
   $('cancel').hidden = !running;
   $('clear').hidden = running;
 
@@ -208,7 +228,7 @@ async function init() {
     $('copy-links').textContent = `Copied ${urls.length}`;
     setTimeout(() => ($('copy-links').textContent = 'Copy links'), 1500);
   });
-  for (const id of ['opt-folder', 'opt-dated', 'opt-delay', 'opt-selector', 'opt-custom-only', 'opt-all-pages']) {
+  for (const id of ['opt-zip', 'opt-folder', 'opt-dated', 'opt-delay', 'opt-selector', 'opt-custom-only', 'opt-all-pages']) {
     $(id).addEventListener('change', saveOptions);
   }
   chrome.storage.onChanged.addListener((changes, area) => {

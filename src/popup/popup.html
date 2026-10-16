@@ -24,7 +24,7 @@
 
     <section class="card">
       <p class="hint">
-        Open the Agreements list and make sure the rows are visible, then scan.
+        Open the Agreements list on its first page and make sure the rows are visible, then scan.
       </p>
       <button id="scan" class="btn primary" type="button">Scan this page</button>
     </section>
@@ -51,17 +51,21 @@
 
     <details class="card options" id="options">
       <summary>Options</summary>
+      <label class="check">
+        <input id="opt-zip" type="checkbox" />
+        <span>Save everything as one ZIP file (a folder of all the PDFs)</span>
+      </label>
+      <label class="check">
+        <input id="opt-all-pages" type="checkbox" />
+        <span>Go through every page until the last one (clicks "Next" and collects everything)</span>
+      </label>
       <label class="field">
-        <span>Download folder (inside your Downloads folder)</span>
+        <span id="opt-folder-label">ZIP and folder name</span>
         <input id="opt-folder" type="text" placeholder="VendorCentral Agreements" />
       </label>
       <label class="check">
         <input id="opt-dated" type="checkbox" />
-        <span>Put files in a dated subfolder (YYYY-MM-DD)</span>
-      </label>
-      <label class="check">
-        <input id="opt-all-pages" type="checkbox" />
-        <span>Go through every page of the list (clicks "Next" and downloads everything found)</span>
+        <span>Add today's date to the name (YYYY-MM-DD)</span>
       </label>
       <label class="field">
         <span>Delay between downloads (ms)</span>
