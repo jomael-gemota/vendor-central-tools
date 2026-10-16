@@ -141,16 +141,19 @@
   function classifyLink(el, { force = false } = {}) {
     const label = labelOf(el);
     if (!force && EXCLUDED_LABEL.test(label)) return null;
-    const url = resolveUrl(el.getAttribute('href'));
-    const usable = url && /^https?:$/.test(url.protocol) && !(url.hash && url.href.split('#')[0] === location.href.split('#')[0]);
+    const rawHref = clean(el.getAttribute('href'));
+    const url = resolveUrl(rawHref);
+    const scripted = !rawHref || rawHref === '#' || /^(javascript|blob|data):/i.test(rawHref);
+    const samePageAnchor = !scripted && url && url.hash && url.href.split('#')[0] === location.href.split('#')[0];
+    const usable = !scripted && !samePageAnchor && url && /^https?:$/.test(url.protocol);
     const looksPdf = usable && PDF_URL.test(url.href);
     const hasDownloadAttr = el.hasAttribute('download');
-    const labelled = ACTION_LABEL.test(label) || AGREEMENT_LABEL.test(label);
 
     if (usable && (force || looksPdf || hasDownloadAttr || ACTION_LABEL.test(label))) {
       return register(el, 'link', url, label, looksPdf ? 'pdf-url' : 'labelled-link');
     }
-    if (!usable && (force || labelled)) {
+    const inRow = Boolean(closestDeep(el, ROW_SELECTOR));
+    if (scripted && (force || ACTION_LABEL.test(label) || (inRow && AGREEMENT_LABEL.test(label)))) {
       return register(el, 'click', null, label, 'scripted-link');
     }
     return null;

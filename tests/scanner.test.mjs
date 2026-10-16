@@ -32,7 +32,7 @@ function addShadowLink(window, parent, href, label) {
 }
 
 const TABLE = `
-  <nav><a href="/vcnext/finance">Payments</a><a href="/help">Help</a></nav>
+  <nav><a href="/vcnext/finance">Payments</a><a href="/vcnext/finance#agreements">Agreements</a><a href="/help">Help</a></nav>
   <button>Export to CSV</button>
   <table><tbody>
     <tr><td>AGR-1</td><td>Co-op Agreement</td><td>Active</td><td><a href="/files/AGR-1.pdf">Download PDF</a></td></tr>
