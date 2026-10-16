@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Vendor Central Agreement PDF Extractor",
   "short_name": "VC Agreements",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Open every agreement on every page of the Vendor Central Agreements table, save its Print view as PDF, and bundle them into one ZIP.",
   "minimum_chrome_version": "116",
   "permissions": [
@@ -36,5 +36,31 @@
   "action": {
     "default_title": "Extract agreement PDFs",
     "default_popup": "src/popup/popup.html"
-  }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://vendorcentral.amazon.com/*",
+        "https://vendorcentral.amazon.ca/*",
+        "https://vendorcentral.amazon.com.mx/*",
+        "https://vendorcentral.amazon.com.br/*",
+        "https://vendorcentral.amazon.co.uk/*",
+        "https://vendorcentral.amazon.de/*",
+        "https://vendorcentral.amazon.fr/*",
+        "https://vendorcentral.amazon.it/*",
+        "https://vendorcentral.amazon.es/*",
+        "https://vendorcentral.amazon.nl/*",
+        "https://vendorcentral.amazon.co.jp/*",
+        "https://vendorcentral.amazon.com.au/*",
+        "https://vendorcentral.amazon.in/*"
+      ],
+      "js": [
+        "src/content/print-hook.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "world": "MAIN"
+    }
+  ]
 }

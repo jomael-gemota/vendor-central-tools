@@ -15,6 +15,7 @@ const referenced = [
   manifest.background?.service_worker,
   manifest.action?.default_popup,
   'src/content/scanner.js',
+  ...(manifest.content_scripts || []).flatMap((c) => c.js || []),
   'src/offscreen/offscreen.html',
   'src/offscreen/offscreen.js',
   'src/lib/zip.js',
@@ -35,7 +36,7 @@ for (const page of [manifest.action.default_popup, 'src/offscreen/offscreen.html
 }
 
 const background = readFileSync(join(root, manifest.background.service_worker), 'utf8');
-for (const constant of ['SCANNER_FILE', 'OFFSCREEN_URL']) {
+for (const constant of ['SCANNER_FILE', 'PRINT_HOOK_FILE', 'OFFSCREEN_URL']) {
   const ref = background.match(new RegExp(`${constant} = '([^']+)'`));
   if (!ref || !existsSync(join(root, ref[1]))) errors.push(`background ${constant} path is invalid`);
 }
