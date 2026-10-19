@@ -22,7 +22,9 @@ No build step and no `npm install` are needed to use it.
 ## Use
 
 1. Sign in to <https://vendorcentral.amazon.com/vcnext/finance>, open the Agreements table
-   (for example the **CoOp** tab), and go to its **first page**.
+   (for example the **CoOp** tab), and go to its **first page**. This works the same for US
+   and Canada accounts; on Canada accounts the table is shown inside an embedded frame, which
+   the extension handles for you.
 2. Click the extension icon. It lists every agreement in the table, named
    `<Agreement ID> - <Title>`, for example
    `114968885 - Halloween US Kitchen FLEXIBLE_ASIN_BASED LENK9 2026-10-17 to 2026-10-29 USD`.
@@ -102,8 +104,8 @@ buttons. A custom CSS selector under Options can point it at specific links or b
 
 ## Troubleshooting
 
-- **The list shows buttons and links instead of your agreements** (for example on a
-  Canada or other non-US account): that page's agreements table isn't recognised yet. Open the
+- **The list shows buttons and links instead of your agreements**: that account's agreements
+  table isn't recognised yet (US and Canada layouts are supported). Open the
   Agreements page, click **Save page HTML for support** in the popup, and send the downloaded
   `vendor-central-page-html.txt`. It contains the page and every frame inside it (Vendor
   Central loads some agreement lists inside an embedded frame, which "Copy element" in
@@ -139,6 +141,7 @@ Requires Node 18+.
 npm install
 npm run check      # lint (ESLint) -> unit tests (node:test + jsdom) -> manifest validation
 npm run fixture    # mock Agreements page at http://127.0.0.1:47321/vcnext/finance
+                   # Canada-style (table inside a frame): http://127.0.0.1:47321/vcnext/finance-ca
 npm run package    # dist/vendor-central-agreement-extractor/ (load this) + a .zip of it
 ```
 
