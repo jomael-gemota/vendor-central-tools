@@ -15,6 +15,7 @@ const DEFAULT_OPTIONS = {
   customSelector: '',
   customOnly: false,
   allPages: true,
+  startPage: 0,
 };
 
 let pendingClick = null;
@@ -708,7 +709,45 @@ async function pageState(tabId) {
       .map((r) => r.result.agreementKey || '')
       .filter(Boolean)
       .join('||'),
+    pageNumber: (states.find((r) => r.result.pageNumber) || { result: {} }).result.pageNumber || null,
   };
+}
+
+// Walks the table's pager to page `target` (clicking the closest shown page
+// number each time). Returns { ok, page } or { ok: false, error }.
+async function goToPage(tabId, target) {
+  for (let step = 0; step < MAX_PAGES; step++) {
+    if (cancelRequested) throw new Error('Cancelled');
+    await injectScanner(tabId);
+    const before = await pageState(tabId);
+    if (before.pageNumber === target) return { ok: true, page: target };
+    if (!before.pageNumber) return { ok: false, error: "Couldn't read the current page number from the table's pager." };
+
+    const targets = await runInFrames(tabId, (n) => globalThis.__vcAgreementExtractor.pageStepTarget(n), [target]);
+    const hit = targets.find((t) => t.result && (t.result.ok || t.result.error === 'out-of-range'));
+    if (!hit || !hit.result.ok) {
+      const last = hit ? hit.result.current : before.pageNumber;
+      return { ok: false, error: `Page ${target} doesn't exist; the table ends at page ${last}.` };
+    }
+    if (hit.result.reachable) {
+      await attachDebugger(tabId);
+      const { x, y } = hit.result;
+      const mouse = (params) => withTimeout(cdp(tabId, 'Input.dispatchMouseEvent', { x, y, ...params }), 4000, 'busy');
+      await mouse({ type: 'mouseMoved' }).catch(() => {});
+      await mouse({ type: 'mousePressed', button: 'left', clickCount: 1 }).catch(() => {});
+      await mouse({ type: 'mouseReleased', button: 'left', clickCount: 1 }).catch(() => {});
+    } else {
+      await runInFrames(tabId, (n) => globalThis.__vcAgreementExtractor.clickPageStep(n), [target], [hit.frameId]);
+    }
+    let changed = await waitForPageChange(tabId, before, NEXT_CLICK_WAIT_MS);
+    if (!changed.state && changed.sameAsBefore) {
+      await runInFrames(tabId, (n) => globalThis.__vcAgreementExtractor.clickPageStep(n), [target], [hit.frameId]);
+      changed = await waitForPageChange(tabId, before, PAGE_CHANGE_TIMEOUT_MS);
+    }
+    if (!changed.state) return { ok: false, error: `The table didn't move past page ${before.pageNumber}.` };
+    await setRun({ page: changed.state.pageNumber || 0 });
+  }
+  return { ok: false, error: `Gave up before reaching page ${target}.` };
 }
 
 // Prefer a trusted mouse click on the table's own Next control: some pagers
@@ -794,6 +833,15 @@ async function startRun(tabId, selectedItems, options) {
       await zipCall({ type: 'zip-reset' });
     }
     await injectScanner(tabId);
+    let page = (await pageState(tabId)).pageNumber || 1;
+    const startPage = options.allPages ? Math.floor(Number(options.startPage) || 0) : 0;
+    if (startPage > 0 && startPage !== page) {
+      await logRun(`Going to page ${startPage} (the table is on page ${page})…`);
+      const moved = await goToPage(tabId, startPage);
+      if (!moved.ok) throw new Error(moved.error);
+      page = startPage;
+      items = await scanTab(tabId, options);
+    }
     seenPages.add(pageKey(await pageState(tabId)));
 
     const processItem = async (item, pageFolder) => {
@@ -812,7 +860,7 @@ async function startRun(tabId, selectedItems, options) {
       }
     };
 
-    for (let page = 1; page <= MAX_PAGES; page++) {
+    for (let visited = 0; visited < MAX_PAGES; visited++) {
       const pageFolder = options.allPages ? `${folder}/${pageFolderName(page)}` : folder;
       const where = options.allPages ? `${pageFolderName(page)}/` : '';
       const fresh = uniqueNames(
@@ -883,6 +931,7 @@ async function startRun(tabId, selectedItems, options) {
         break;
       }
       seenPages.add(key);
+      page = next.state.pageNumber || page + 1;
       items = await scanTab(tabId, options);
     }
   } catch (err) {
@@ -925,7 +974,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case 'scan': {
         const options = { ...(await getOptions()), ...(msg.options || {}) };
         const items = await scanTab(msg.tabId, options);
-        return { ok: true, items };
+        const { pageNumber } = await pageState(msg.tabId).catch(() => ({}));
+        return { ok: true, items, pageNumber: pageNumber || null };
       }
       case 'download': {
         const { run } = await chrome.storage.session.get('run');
