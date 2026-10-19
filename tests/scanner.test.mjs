@@ -289,6 +289,26 @@ test('clicks a Katal-style chevron inside a pagination shadow root', () => {
   assert.equal(clicked, 1);
 });
 
+test('never offers Accept/Sign controls, Action Center cards or footer links', () => {
+  const window = load(`
+    <div class="action-center-category"><div data-testid="action-card" class="action-card" role="button"
+      aria-label="Review Co-op agreements">Review Co-op agreements <b>2</b> agreements await acceptance</div></div>
+    <table><tr><td>Co-op 2026</td><td><button>Accept agreement</button> <button>Sign agreement</button>
+      <a href="#">View agreement</a></td></tr></table>
+    <div id="sc-footer-container"><a href="https://d437nepi28pn7.cloudfront.net/EN/legal/terms.pdf">Site Terms</a></div>`);
+  const labels = inject(window).scan().items.map((i) => i.label);
+  assert.deepEqual(labels, ['View agreement']);
+});
+
+test('recognises Contract Title / Contract Number columns', () => {
+  const window = load(`<table>
+    <tr><th>Contract Title</th><th>Contract Number</th><th>Status</th></tr>
+    <tr><td><a href="#">CA Co-op 2026</a></td><td>CA-1001</td><td>Active</td></tr></table>`);
+  const { items, mode } = inject(window).scan();
+  assert.equal(mode, 'print');
+  assert.deepEqual(items.map((i) => i.name), ['CA-1001 - CA Co-op 2026']);
+});
+
 test('injecting twice keeps a single instance', () => {
   const window = load(TABLE);
   const first = inject(window);

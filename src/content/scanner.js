@@ -5,6 +5,9 @@
   const ACTION_LABEL = /\b(download|pdf)\b/i;
   const AGREEMENT_LABEL = /\b(agreements?|contracts?|view (?:agreement|contract|document|pdf))\b/i;
   const EXCLUDED_LABEL = /\b(csv|xlsx?|excel|spreadsheet|template)\b/i;
+  // Never auto-click controls that change an agreement's state.
+  const UNSAFE_LABEL = /\b(accept|sign|approve|agree|decline|reject|withdraw|delete|remove|submit)\b/i;
+  const IGNORED_AREA = '[data-testid="action-card"], [class*="action-center" i], #sc-footer-container, footer';
   const GENERIC_LABEL = /^(download|download pdf|pdf|view|view pdf|open|link|agreement|contract|details|file|document)$/i;
   const NEXT_LABEL = /^(?:next(?: page)?\s*[→›»>]?|›|»|>|→)$/i;
   const PRINT_LABEL = /^print\b/i;
@@ -150,9 +153,13 @@
     };
   }
 
+  function isUnsafe(el, label) {
+    return UNSAFE_LABEL.test(label) || Boolean(closestDeep(el, IGNORED_AREA));
+  }
+
   function classifyLink(el, { force = false } = {}) {
     const label = labelOf(el);
-    if (!force && EXCLUDED_LABEL.test(label)) return null;
+    if (!force && (EXCLUDED_LABEL.test(label) || isUnsafe(el, label))) return null;
     const rawHref = clean(el.getAttribute('href'));
     const url = resolveUrl(rawHref);
     const scripted = !rawHref || rawHref === '#' || /^(javascript|blob|data):/i.test(rawHref);
@@ -174,7 +181,8 @@
   function classifyButton(el, { force = false } = {}) {
     if (isDisabled(el)) return null;
     const label = labelOf(el);
-    if (!force && (EXCLUDED_LABEL.test(label) || !(ACTION_LABEL.test(label) || AGREEMENT_LABEL.test(label)))) {
+    if (!force && (EXCLUDED_LABEL.test(label) || isUnsafe(el, label))) return null;
+    if (!force && !(ACTION_LABEL.test(label) || AGREEMENT_LABEL.test(label))) {
       return null;
     }
     if (!force && /\b(all|export|bulk)\b/i.test(label)) return null;
@@ -267,8 +275,10 @@
   function scanAgreementTable({ register = true } = {}) {
     for (const table of deepQueryAll(document, 'table, [role="table"], [role="grid"]')) {
       const headers = headerTexts(table);
-      const titleIdx = headers.findIndex((h) => /^(agreement\s+)?(title|name)$/i.test(h));
-      const idIdx = headers.findIndex((h) => /agreement\s*(id|number|no\.?|#)/i.test(h) && !/related/i.test(h));
+      const titleIdx = headers.findIndex((h) => /^((agreement|contract)\s+)?(title|name)$/i.test(h));
+      const idIdx = headers.findIndex(
+        (h) => /(agreement|contract)\s*(id|number|no\.?|#)/i.test(h) && !/related|parent|original/i.test(h),
+      );
       if (titleIdx < 0 || idIdx < 0) continue;
       agreementTable = table;
 
