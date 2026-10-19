@@ -10,8 +10,20 @@ const DEFAULTS = {
   allPages: true,
 };
 const OPTIONS_KEY = 'optionsV2';
+const INVENTORY_KEY = 'inventoryV1';
 
-const state = { tab: null, items: [], selected: new Set(), pageNumber: null };
+const INVENTORY_DASHBOARD_URL = 'https://vendorcentral.amazon.com/retail-analytics/dashboard/inventory';
+
+const state = {
+  tab: null,
+  items: [],
+  selected: new Set(),
+  pageNumber: null,
+  running: false,
+  onVendorCentral: false,
+  onDashboard: false,
+  scanned: false,
+};
 
 function showError(message) {
   const el = $('error');
@@ -140,6 +152,7 @@ function renderItems() {
 
 async function scan() {
   showError('');
+  state.scanned = true;
   const btn = $('scan');
   btn.disabled = true;
   btn.classList.add('loading');
@@ -224,18 +237,78 @@ async function download() {
   if (!res || !res.ok) showError((res && res.error) || 'Could not start downloads');
 }
 
+async function loadInventory(isCanadaSite) {
+  const { DEFAULT_RANGE } = globalThis.VcaeInventory;
+  const stored = (await chrome.storage.local.get(INVENTORY_KEY))[INVENTORY_KEY] || {};
+  $('inv-market').value = stored.market || (isCanadaSite ? 'CA' : 'US');
+  $('inv-start').value = stored.start || DEFAULT_RANGE.start;
+  $('inv-end').value = stored.end || DEFAULT_RANGE.end;
+  updateInventory();
+}
+
+function readInventory() {
+  return { market: $('inv-market').value, start: $('inv-start').value, end: $('inv-end').value };
+}
+
+function updateInventory() {
+  const { weeksBetween } = globalThis.VcaeInventory;
+  const { start, end } = readInventory();
+  const weeks = weeksBetween(start, end);
+  $('inv-summary').textContent = weeks.length
+    ? `${weeks.length} week(s): ${weeks[0].startDate} to ${weeks[weeks.length - 1].endDate}`
+    : 'No full Monday–Sunday week falls between these dates.';
+  $('inv-not-dashboard').hidden = state.onDashboard;
+  $('inv-open-dashboard').hidden = state.onDashboard;
+  $('inv-export').hidden = !state.onDashboard;
+  $('inv-export').disabled = state.running || weeks.length === 0;
+  $('inv-export').textContent = state.running
+    ? 'Export in progress…'
+    : `Export ${weeks.length} weekly CSV${weeks.length === 1 ? '' : 's'}`;
+}
+
+async function saveInventory() {
+  await chrome.storage.local.set({ [INVENTORY_KEY]: readInventory() });
+  updateInventory();
+}
+
+async function showInventoryFolder() {
+  const folder = await globalThis.VcaeFolderStore.get().catch(() => null);
+  $('inv-folder').textContent = folder
+    ? `Saves into the "${folder.name}" folder (you can change it in the export tab).`
+    : "You'll pick the save folder once, in the export tab that opens.";
+}
+
+// The export tab writes the files and holds the folder permission, so the run
+// starts from there rather than from this popup, which closes on blur.
+async function exportInventory() {
+  showError('');
+  await saveInventory();
+  const query = new URLSearchParams({ tab: String(state.tab.id), ...readInventory() });
+  await chrome.tabs.create({
+    url: chrome.runtime.getURL(`src/export/export.html?${query}`),
+    index: state.tab.index + 1,
+    openerTabId: state.tab.id,
+  });
+  window.close();
+}
+
 function renderRun(run) {
   const panel = $('progress');
+  state.running = Boolean(run && (run.status === 'running' || run.status === 'zipping'));
+  updateInventory();
   if (!run) {
     panel.hidden = true;
     updateDownloadButton(false);
     return;
   }
   panel.hidden = false;
-  const running = run.status === 'running' || run.status === 'zipping';
+  const running = state.running;
   const zip = run.mode === 'zip';
+  const inventory = run.mode === 'inventory';
   const titles = {
-    running: `${zip ? 'Collecting PDFs' : 'Downloading'}… (page ${run.page || 1})`,
+    running: inventory
+      ? `Exporting week ${run.current || '…'}`
+      : `${zip ? 'Collecting PDFs' : 'Downloading'}… (page ${run.page || 1})`,
     zipping: 'Creating ZIP…',
     finished: run.failed ? 'Finished with some failures' : 'All done',
     cancelled: run.zipFile ? 'Cancelled (partial ZIP saved)' : 'Cancelled',
@@ -243,7 +316,7 @@ function renderRun(run) {
   };
   $('progress-title').textContent = titles[run.status] || run.status;
   const processed = (run.done || 0) + (run.failed || 0);
-  const verb = zip ? 'collected' : 'saved';
+  const verb = zip ? 'collected' : inventory ? 'exported' : 'saved';
   $('progress-count').textContent = `${run.done || 0} ${verb}${run.failed ? ` · ${run.failed} failed` : ''} / ${run.total || 0}`;
   $('bar-fill').style.width = run.total ? `${Math.round((processed / run.total) * 100)}%` : running ? '5%' : '100%';
   const bytes = run.zipBytes || 0;
@@ -257,7 +330,7 @@ function renderRun(run) {
       ? `Saved to Downloads/${run.zipFile}${sizeMb}`
       : `Will save Downloads/${run.folder}.zip${sizeMb}`
     : run.folder
-      ? `Saving to Downloads/${run.folder}`
+      ? `Saving to ${inventory ? '' : 'Downloads/'}${run.folder}`
       : '';
   $('cancel').hidden = !running;
   $('clear').hidden = running;
@@ -276,13 +349,35 @@ function renderRun(run) {
   updateDownloadButton(running);
 }
 
+function showView(view) {
+  document.body.dataset.view = view;
+  for (const tab of document.querySelectorAll('.tab')) {
+    tab.setAttribute('aria-selected', String(tab.dataset.view === view));
+  }
+  if (view === 'agreements' && state.onVendorCentral && !state.onDashboard && !state.scanned) scan();
+}
+
 async function init() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   state.tab = tab;
-  const isVendorCentral = /^https:\/\/vendorcentral\.amazon\./i.test(tab?.url || '');
-  $('site-warning').hidden = isVendorCentral || !tab?.url;
+  state.onVendorCentral = /^https:\/\/vendorcentral\.amazon\./i.test(tab?.url || '');
+  state.onDashboard = state.onVendorCentral && /^https:\/\/[^/]+\/retail-analytics\//i.test(tab.url);
+  $('site-warning').hidden = state.onVendorCentral || !tab?.url;
 
   await loadOptions();
+  await loadInventory(/^https:\/\/vendorcentral\.amazon\.ca\//i.test(tab?.url || ''));
+  await showInventoryFolder();
+  $('inv-export').addEventListener('click', exportInventory);
+  $('inv-open-dashboard').addEventListener('click', async () => {
+    await chrome.tabs.create({ url: INVENTORY_DASHBOARD_URL });
+    window.close();
+  });
+  for (const tabButton of document.querySelectorAll('.tab')) {
+    tabButton.addEventListener('click', () => showView(tabButton.dataset.view));
+  }
+  for (const id of ['inv-market', 'inv-start', 'inv-end']) {
+    $(id).addEventListener('change', saveInventory);
+  }
   const { run } = await chrome.storage.session.get('run');
   renderRun(run);
 
@@ -309,7 +404,7 @@ async function init() {
     if (area === 'session' && changes.run) renderRun(changes.run.newValue);
   });
 
-  if (isVendorCentral) scan();
+  showView(state.onDashboard ? 'inventory' : 'agreements');
 }
 
 init().catch((err) => showError(friendlyError(err.message)));

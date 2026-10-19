@@ -34,7 +34,7 @@
     "service_worker": "src/background.js"
   },
   "action": {
-    "default_title": "Extract agreement PDFs",
+    "default_title": "Agreement PDFs and Inventory CSVs",
     "default_popup": "src/popup/popup.html"
   },
   "content_scripts": [

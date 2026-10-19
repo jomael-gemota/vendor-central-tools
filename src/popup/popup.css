@@ -298,7 +298,23 @@ h1 {
   font-size: 12px;
 }
 
-.field input {
+.card-title {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.field-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.field-row .field {
+  margin: 4px 0;
+}
+
+.field input,
+.field select {
   width: 100%;
   padding: 7px 9px;
   border: 1px solid var(--border);
@@ -306,7 +322,8 @@ h1 {
   font: inherit;
 }
 
-.field input:focus {
+.field input:focus,
+.field select:focus {
   outline: 2px solid #0972d3;
   outline-offset: -1px;
 }
@@ -362,6 +379,52 @@ h1 {
   bottom: 0;
   padding: 10px 12px 12px;
   background: linear-gradient(transparent, var(--bg) 30%);
+}
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  margin: 10px 12px 0;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+}
+
+.tab {
+  flex: 1;
+  appearance: none;
+  border: 0;
+  border-radius: 7px;
+  padding: 6px 8px;
+  font: inherit;
+  font-weight: 600;
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+}
+
+.tab:hover {
+  color: var(--text);
+}
+
+.tab[aria-selected='true'] {
+  background: var(--accent-ink);
+  color: #fff;
+}
+
+.tab:focus-visible {
+  outline: 2px solid #0972d3;
+  outline-offset: 1px;
+}
+
+.notice.inline {
+  margin: 0 0 10px;
+}
+
+body[data-view='agreements'] .view-inventory,
+body[data-view='inventory'] .view-agreements {
+  display: none !important;
 }
 
 [hidden] {
