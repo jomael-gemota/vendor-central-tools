@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Inventory CSV export</title>
+    <link rel="stylesheet" href="../popup/popup.css" />
+    <link rel="stylesheet" href="export.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div class="brand">
+        <span class="logo" aria-hidden="true">CSV</span>
+        <div>
+          <h1>Inventory weekly CSV export</h1>
+          <p class="subtitle">Vendor Central · keep this tab open until the export finishes</p>
+        </div>
+      </div>
+    </header>
+
+    <section class="card">
+      <strong class="card-title">Save folder</strong>
+      <p id="folder-name" class="muted">No folder chosen yet.</p>
+      <p id="folder-hint" class="hint" hidden></p>
+      <button id="grant" class="btn primary" type="button" hidden>Choose a folder and start</button>
+      <button id="change" class="btn ghost small wide-link" type="button" hidden>Use a different folder</button>
+    </section>
+
+    <section id="progress" class="card" hidden>
+      <div class="progress-head">
+        <strong id="progress-title">Exporting…</strong>
+        <span id="progress-count"></span>
+      </div>
+      <div class="bar"><div id="bar-fill" class="bar-fill"></div></div>
+      <ol id="log" class="log"></ol>
+      <div class="row">
+        <button id="cancel" class="btn ghost" type="button">Cancel</button>
+      </div>
+    </section>
+
+    <div id="error" class="notice error" role="alert" hidden></div>
+
+    <script src="../lib/folder-store.js"></script>
+    <script src="export.js" type="module"></script>
+  </body>
+</html>

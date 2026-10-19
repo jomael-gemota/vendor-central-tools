@@ -12,7 +12,7 @@ export default [
     },
   },
   {
-    files: ['src/popup/**/*.js'],
+    files: ['src/popup/**/*.js', 'src/export/**/*.js'],
     languageOptions: { sourceType: 'module' },
   },
   {
@@ -21,6 +21,7 @@ export default [
   },
   {
     files: ['src/background.js'],
+    languageOptions: { globals: globals.serviceworker },
     rules: { 'no-control-regex': 'off' },
   },
 ];

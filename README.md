@@ -83,6 +83,43 @@ again.
 | Delay between downloads | Pause between agreements so Vendor Central doesn't throttle you. |
 | Custom CSS selector / Only use the custom selector | Only for pages without the Agreements table (see below). |
 
+## Inventory weekly CSV export
+
+A second function, for Retail Analytics:
+
+1. Open <https://vendorcentral.amazon.com/retail-analytics/dashboard/inventory> and let it
+   load. After installing or updating the extension, reload this page once.
+2. Click the extension icon. The popup has two tabs, **Agreement PDFs** and **Inventory
+   CSVs**; it opens on Inventory CSVs on Retail Analytics pages and on Agreement PDFs
+   everywhere else. On other pages, Inventory CSVs has an **Open the Inventory dashboard**
+   button.
+3. Pick the market (**United States** or **Canada**) and the range. The defaults, first week
+   2024-10-14 and last week ending 2026-10-11, give 104 Monday–Sunday weeks.
+4. Click **Export 104 weekly CSVs**. An export tab opens next to the dashboard:
+   - The first time, click **Choose a folder and start** and pick or create a folder, for
+     example `Downloads\VendorCentral Inventory`.
+   - Later runs start on their own. If Chrome asks to confirm access to the folder again,
+     click the button once and choose **Allow on every visit** so it stops asking.
+5. Leave both tabs open until the export tab says **All done**. They can stay in the
+   background.
+
+For each week it requests the export (the same request the page's Export button sends), waits
+in the Download Manager for that report to finish, and writes the CSV straight into
+`<your folder>/<US|CA>/` as `US_Inventory_2026-10-05_to_2026-10-11.csv` or
+`CA_Inventory_2026-10-05_to_2026-10-11.csv` (Amazon's own name, such as
+`Inventory_ASIN_Manufacturing_Retail_UnitedStates_Custom_10-05-2026_10-11-2026`, is only
+used to find the report in the Download Manager). There is no
+Save As window, even with Chrome's "Ask where to save each file" setting on, because the files
+don't go through Chrome's downloads (so they don't appear in `chrome://downloads` either).
+Running a week again replaces its file. The log ends with any weeks that still couldn't be
+exported.
+
+The extension never asks for your cookies or security token: the requests run inside the
+page, using the headers the dashboard itself sends. If it hasn't seen those yet (for example
+right after the extension was reloaded), it reloads the dashboard tab first; it does the same
+before retrying a week that got HTTP 400, 401 or 403. A failing week is retried up to three
+times (after 5 s, 20 s and 60 s), and weeks that still failed get one more pass at the end.
+
 ## How it works
 
 1. **Find the table.** `src/content/scanner.js` looks for a table whose header has a
@@ -172,7 +209,11 @@ manifest.json             MV3 manifest
 src/background.js         Service worker: run loop, print capture, PDF rendering, pagination, ZIP
 src/content/scanner.js    Injected on demand: table/row detection, agreement window, Next page
 src/content/print-hook.js Main-world hook loaded at page start: suppresses print dialogs during a run
+src/content/api-hook.js   Main-world hook loaded at page start: records Retail Analytics request headers
+src/lib/inventory-report.js Inventory export: weeks, payloads, file names, Download Manager matching
 src/popup/                Toolbar popup UI
+src/export/               Inventory export tab: save-folder access, writes the CSVs, shows progress
+src/lib/folder-store.js   Remembers the chosen save folder (IndexedDB)
 src/offscreen/            Hidden page that assembles the ZIP (service workers can't make blob URLs)
 src/lib/zip.js            Dependency-free ZIP writer
 fixtures/agreements.html  Mock Agreements page for manual testing

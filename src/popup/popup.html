@@ -2,27 +2,66 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>Agreement PDF Extractor</title>
+    <title>Vendor Central Tools</title>
     <link rel="stylesheet" href="popup.css" />
   </head>
-  <body>
+  <body data-view="agreements">
     <header class="header">
       <div class="brand">
-        <span class="logo" aria-hidden="true">PDF</span>
+        <span class="logo" aria-hidden="true">VC</span>
         <div>
-          <h1>Agreement PDF Extractor</h1>
-          <p class="subtitle">Vendor Central</p>
+          <h1>Vendor Central Tools</h1>
+          <p class="subtitle">Agreement PDFs · Inventory CSVs</p>
         </div>
       </div>
     </header>
 
-    <div id="site-warning" class="notice warn" hidden>
+    <nav class="tabs" role="tablist" aria-label="Function">
+      <button id="tab-agreements" class="tab" type="button" role="tab" data-view="agreements">Agreement PDFs</button>
+      <button id="tab-inventory" class="tab" type="button" role="tab" data-view="inventory">Inventory CSVs</button>
+    </nav>
+
+    <div id="site-warning" class="notice warn view-agreements" hidden>
       This tab isn't a Vendor Central page. Open
       <strong>vendorcentral.amazon.com/vcnext/finance</strong>, sign in, then scan. You can still scan
       this page anyway.
     </div>
 
-    <section class="card">
+    <section id="inventory" class="card view-inventory">
+      <strong class="card-title">Inventory weekly CSV export</strong>
+      <p class="hint">
+        Exports the Inventory report (ASIN view, Manufacturing, Retail) once per Monday–Sunday week
+        and writes each CSV straight into a folder you choose, with no Save As window. Keep this
+        tab and the export tab open while it runs. For Canada, switch Vendor Central to the Canada
+        account first if Amazon asks.
+      </p>
+      <label class="field">
+        <span>Market</span>
+        <select id="inv-market">
+          <option value="US">United States (USD)</option>
+          <option value="CA">Canada (CAD)</option>
+        </select>
+      </label>
+      <div class="field-row">
+        <label class="field">
+          <span>First week (starts on)</span>
+          <input id="inv-start" type="date" />
+        </label>
+        <label class="field">
+          <span>Last week (ends on)</span>
+          <input id="inv-end" type="date" />
+        </label>
+      </div>
+      <p id="inv-summary" class="muted"></p>
+      <p id="inv-folder" class="muted"></p>
+      <div id="inv-not-dashboard" class="notice warn inline" hidden>
+        The export runs from the Inventory dashboard. Open it, then click the extension icon again.
+      </div>
+      <button id="inv-open-dashboard" class="btn primary" type="button" hidden>Open the Inventory dashboard</button>
+      <button id="inv-export" class="btn primary" type="button" disabled>Export weekly CSVs</button>
+    </section>
+
+    <section id="agreements" class="card view-agreements">
       <p class="hint">
         Open the Agreements table, then scan. Each agreement is opened, printed to PDF and closed
         for you. To skip pages you already have, set "Start at page". Leave the tab alone while it
@@ -35,7 +74,7 @@
       </button>
     </section>
 
-    <section id="results" class="card" hidden>
+    <section id="results" class="card view-agreements" hidden>
       <div class="results-head">
         <label class="check">
           <input id="select-all" type="checkbox" checked />
@@ -55,7 +94,7 @@
       </div>
     </section>
 
-    <details class="card options" id="options">
+    <details class="card options view-agreements" id="options">
       <summary>Options</summary>
       <label class="check">
         <input id="opt-zip" type="checkbox" />
@@ -103,7 +142,7 @@
 
     <div id="error" class="notice error" role="alert" hidden></div>
 
-    <footer class="footer">
+    <footer id="footer" class="footer view-agreements">
       <label class="start-page" id="start-page-row">
         <span>Start at page</span>
         <input id="opt-start-page" type="number" min="1" step="1" inputmode="numeric" placeholder="1" />
@@ -112,6 +151,8 @@
       <button id="download" class="btn primary wide" type="button" disabled>Download selected</button>
     </footer>
 
+    <script src="../lib/inventory-report.js"></script>
+    <script src="../lib/folder-store.js"></script>
     <script src="popup.js" type="module"></script>
   </body>
 </html>
