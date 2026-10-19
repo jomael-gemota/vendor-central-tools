@@ -22,14 +22,18 @@ No build step and no `npm install` are needed to use it.
 ## Use
 
 1. Sign in to <https://vendorcentral.amazon.com/vcnext/finance>, open the Agreements table
-   (for example the **CoOp** tab), and go to its **first page**. This works the same for US
+   (for example the **CoOp** tab). This works the same for US
    and Canada accounts; on Canada accounts the table is shown inside an embedded frame, which
    the extension handles for you.
 2. Click the extension icon. It lists every agreement in the table, named
    `<Agreement ID> - <Title>`, for example
    `114968885 - Halloween US Kitchen FLEXIBLE_ASIN_BASED LENK9 2026-10-17 to 2026-10-29 USD`.
-3. Click **Download all pages as ZIP**.
-4. Leave Chrome alone while it works. For each agreement you'll see the agreement window
+3. Optional: to skip pages you already have, type a number in **Start at page** (next to the
+   Download button, which then reads **Download pages N–last as ZIP**). The extension jumps
+   there through the table's page numbers before collecting. Leave it empty to start at the
+   page the table is showing (the popup says which, for example "Table is on page 1").
+4. Click **Download all pages as ZIP**.
+5. Leave Chrome alone while it works. For each agreement you'll see the agreement window
    open, the print tab (the "Promotional Allowance Agreement" page) open and close, and the
    window close again. You never need to press Ctrl+P: the extension saves the print tab as a
    PDF whether or not Chrome's print dialog shows up. It then clicks **Next** and continues
@@ -48,6 +52,9 @@ VendorCentral Agreements 2026-10-16.zip
     └── … one folder per table page, one PDF per agreement
 ```
 
+Page folders use the table's real page numbers, so a run started at page 30 produces
+`Page 30/`, `Page 31/`, … and can be merged with an earlier ZIP without clashes.
+
 Each log line shows the page folder, for example `Added Page 47/77098550 - …`, so a failure
 in the log tells you which page folder to check. An agreement that fails is retried once
 before the extension moves to the next page.
@@ -59,7 +66,8 @@ before the extension moves to the next page.
 
 If you cancel, or something goes wrong partway through, a ZIP of everything collected so far
 is still saved. Anything that failed is listed in red in the popup's log. Unticking rows only
-affects the first page; every agreement on later pages is always included.
+affects the page you scanned; every agreement on later pages is always included (and with a
+start page set, every agreement from that page on).
 
 To include the **Purchasing terms** tab too, switch to it after the first run finishes and run
 again.
