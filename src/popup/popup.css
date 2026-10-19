@@ -254,6 +254,39 @@ h1 {
   font-weight: 600;
 }
 
+.start-page {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  font-size: 13px;
+}
+
+.start-page[hidden] {
+  display: none;
+}
+
+.start-page input {
+  width: 72px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font: inherit;
+}
+
+.start-page input:focus {
+  outline: 2px solid #0972d3;
+  outline-offset: -1px;
+}
+
+.start-page .muted {
+  font-size: 12px;
+}
+
 .field {
   display: grid;
   gap: 4px;

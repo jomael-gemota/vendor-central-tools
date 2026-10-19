@@ -11,7 +11,7 @@ const DEFAULTS = {
 };
 const OPTIONS_KEY = 'optionsV2';
 
-const state = { tab: null, items: [], selected: new Set() };
+const state = { tab: null, items: [], selected: new Set(), pageNumber: null };
 
 function showError(message) {
   const el = $('error');
@@ -55,11 +55,20 @@ function readOptions() {
     customSelector: $('opt-selector').value.trim(),
     customOnly: $('opt-custom-only').checked,
     allPages: $('opt-all-pages').checked,
+    startPage: startPage(),
   };
 }
 
+function startPage() {
+  const n = Math.floor(Number($('opt-start-page').value));
+  return Number.isFinite(n) && n > 1 ? n : 0;
+}
+
+// The start page is chosen per run, so it isn't remembered.
 async function saveOptions() {
-  await chrome.storage.local.set({ [OPTIONS_KEY]: readOptions() });
+  const options = readOptions();
+  delete options.startPage;
+  await chrome.storage.local.set({ [OPTIONS_KEY]: options });
   updateFolderLabel();
   updateDownloadButton();
 }
@@ -74,7 +83,9 @@ function updateDownloadButton(running = false) {
   const zip = $('opt-zip').checked;
   const n = state.selected.size;
   btn.disabled = running || n === 0;
-  const scope = allPages ? 'all pages' : `${n} selected`;
+  const from = startPage() || state.pageNumber;
+  $('start-page-row').hidden = !allPages;
+  const scope = !allPages ? `${n} selected` : from > 1 ? `pages ${from}–last` : 'all pages';
   btn.textContent = running ? 'Download in progress…' : zip ? `Download ${scope} as ZIP` : `Download ${scope}`;
   $('count-label').textContent = `${state.items.length} found · ${n} selected`;
   $('select-all').checked = n > 0 && n === state.items.length;
@@ -138,6 +149,9 @@ async function scan() {
     const res = await send({ type: 'scan', tabId: state.tab.id, options: readOptions() });
     if (!res || !res.ok) throw new Error((res && res.error) || 'Scan failed');
     state.items = res.items;
+    state.pageNumber = res.pageNumber;
+    $('current-page').textContent = res.pageNumber ? `Table is on page ${res.pageNumber}` : '';
+    $('opt-start-page').placeholder = String(res.pageNumber || 1);
     state.selected = new Set(res.items.map((i) => i.id));
     renderItems();
   } catch (err) {
@@ -287,6 +301,7 @@ async function init() {
     $('copy-links').textContent = `Copied ${urls.length}`;
     setTimeout(() => ($('copy-links').textContent = 'Copy links'), 1500);
   });
+  $('opt-start-page').addEventListener('input', () => updateDownloadButton());
   for (const id of ['opt-zip', 'opt-folder', 'opt-dated', 'opt-delay', 'opt-selector', 'opt-custom-only', 'opt-all-pages']) {
     $(id).addEventListener('change', saveOptions);
   }
