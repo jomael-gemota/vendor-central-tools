@@ -50,6 +50,26 @@ createServer(async (req, res) => {
     );
     return;
   }
+  // Canada-style accounts: VC Next shell with the legacy contracts page in a sandboxed frame.
+  if (url.pathname === '/vcnext/finance-ca') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(
+      '<!doctype html><title>Agreements (Canada mock)</title><body style="margin:0">' +
+        '<div style="padding:12px;font:14px sans-serif;background:#232f3e;color:#fff">Vendor Central (Canada mock)</div>' +
+        '<iframe src="/gp/vendor/members/contracts/start" name="vendor-central-content" title="Vendor Central Content" ' +
+        'sandbox="allow-scripts allow-forms allow-downloads allow-same-origin allow-popups allow-modals allow-popups-to-escape-sandbox" ' +
+        'style="border:0;width:100%;height:calc(100vh - 60px)"></iframe></body>',
+    );
+    return;
+  }
+  if (url.pathname === '/gp/vendor/members/contracts/start') {
+    const html = (await readFile(fixture, 'utf8'))
+      .replace('<th>Agreement ID</th><th>Related Agreement ID</th><th>Effective date</th>',
+        '<th>Agreement-ID</th><th>Related Agreement-ID</th><th>Effective-date</th>');
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(html);
+    return;
+  }
   if (url.pathname === '/' || url.pathname.startsWith('/vcnext/finance')) {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(await readFile(fixture));
