@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Vendor Central Agreement PDF Extractor",
   "short_name": "VC Agreements",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Open every agreement on every page of the Vendor Central Agreements table, save its Print view as PDF, and bundle them into one ZIP.",
   "minimum_chrome_version": "116",
   "permissions": [
