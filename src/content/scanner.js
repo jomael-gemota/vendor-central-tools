@@ -273,11 +273,15 @@
   // The Agreements table: a "Title" column whose links open the agreement in a
   // modal, and an "Agreement ID" column used for file names.
   function scanAgreementTable({ register = true } = {}) {
-    for (const table of deepQueryAll(document, 'table, [role="table"], [role="grid"]')) {
+    // Hidden tabs (Purchasing terms while Co-op is shown, and vice versa) keep their
+    // tables in the page, so try the visible ones first.
+    const hidden = (t) => Boolean(closestDeep(t, '[aria-hidden="true"], .aok-hidden, [hidden]'));
+    const tables = deepQueryAll(document, 'table, [role="table"], [role="grid"]');
+    for (const table of [...tables.filter((t) => !hidden(t)), ...tables.filter(hidden)]) {
       const headers = headerTexts(table);
       const titleIdx = headers.findIndex((h) => /^((agreement|contract)\s+)?(title|name)$/i.test(h));
       const idIdx = headers.findIndex(
-        (h) => /(agreement|contract)\s*(id|number|no\.?|#)/i.test(h) && !/related|parent|original/i.test(h),
+        (h) => /(agreement|contract)[\s_-]*(id|number|no\.?|#)/i.test(h) && !/related|parent|original/i.test(h),
       );
       if (titleIdx < 0 || idIdx < 0) continue;
       agreementTable = table;
@@ -393,7 +397,30 @@
     const y = rect.top + rect.height / 2;
     const hit = document.elementFromPoint(x, y);
     const reachable = Boolean(hit && (target.contains(hit) || hit.contains(target) || (aui && aui.contains(hit))));
-    return { ok: true, x, y, reachable };
+    return withTopPoint({ ok: true, x, y, reachable });
+  }
+
+  // Debugger mouse events use the tab's top-level viewport, so a control inside a
+  // frame (the Canada Agreements page is one) needs the frames' offsets added.
+  // Only possible while every frame up the chain is same-origin.
+  function withTopPoint(target) {
+    if (!target.reachable) return target;
+    let { x, y } = target;
+    try {
+      for (let w = window; w !== w.top; w = w.parent) {
+        const frame = w.frameElement;
+        if (!frame) return { ...target, reachable: false };
+        const rect = frame.getBoundingClientRect();
+        const style = w.parent.getComputedStyle(frame);
+        x += rect.left + frame.clientLeft + (parseFloat(style.paddingLeft) || 0);
+        y += rect.top + frame.clientTop + (parseFloat(style.paddingTop) || 0);
+      }
+      const top = window.top;
+      const inView = x >= 0 && y >= 0 && x <= top.innerWidth && y <= top.innerHeight;
+      return { ...target, x, y, reachable: inView };
+    } catch {
+      return { ...target, reachable: false };
+    }
   }
 
   function closeModal() {
@@ -537,7 +564,7 @@
     const y = rect.top + rect.height / 2;
     const hit = rect.width && rect.height ? document.elementFromPoint(x, y) : null;
     const reachable = Boolean(hit && (el.contains(hit) || hit.contains(el) || closestDeep(hit, 'a, button') === el));
-    return { ok: true, x, y, reachable, description: describe(el) };
+    return withTopPoint({ ok: true, x, y, reachable, description: describe(el) });
   }
 
   function goNextPage() {

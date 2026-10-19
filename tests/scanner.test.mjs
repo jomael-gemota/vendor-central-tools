@@ -309,6 +309,44 @@ test('recognises Contract Title / Contract Number columns', () => {
   assert.deepEqual(items.map((i) => i.name), ['CA-1001 - CA Co-op 2026']);
 });
 
+// Shape of the legacy contracts page that Canada accounts load in a frame:
+// hyphenated headers, hidden tabs that keep their tables, an AUI pager template.
+const CANADA = (activeTab) => {
+  const table = (rows) => `<table class="a-bordered mt-table"><tbody>
+    <tr id="head-row" class="mt-head"><th><a href="javascript:void(0)" class="mt-sort-link"> Title </a></th>
+      <th>Agreement-ID</th><th>Related Agreement-ID</th><th>Effective-date</th></tr>
+    ${rows.map(([id, title]) => `<tr class="mt-row"><td><span class="a-declarative" data-action="view-completed-agreement">
+      <a class="a-link-normal" href="#">${title}</a></span></td><td>${id}</td><td></td><td>Nov 19, 2026</td></tr>`).join('')}
+    </tbody></table>`;
+  const pager = (id) => `<div class="mt-foot"><ul class="a-pagination">
+    <li class="a-selected"><a href="javascript:;" aria-current="page">1</a></li>
+    <li id="${id}-next" class="a-normal"><a href="javascript:;" id="${id}-next-a">Next<span class="a-letter-space"></span>→</a></li></ul></div>`;
+  const tab = (name, rows) => `<div class="vft-tab-content${activeTab === name ? '' : ' aok-hidden'}" role="tabpanel"
+    aria-hidden="${activeTab !== name}"><div>${table(rows)}</div>${pager(name)}</div>`;
+  return `<div class="melodic-templates aok-hidden"><ul class="a-pagination"><li class="a-last"><a href="#next" id="tpl-next">Next→</a></li></ul></div>
+    ${tab('coop', [['114845765', 'CA Kitchen LENQ7 CAD'], ['115070995', 'Born to Run Retention Fee']])}
+    ${tab('scs', [['200000001', 'Purchasing terms 2026']])}`;
+};
+
+test('detects the Canada contracts table with hyphenated headers and clicks its own Next', () => {
+  const window = load(CANADA('coop'), 'https://vendorcentral.amazon.com/gp/vendor/members/contracts/start');
+  const api = inject(window);
+  const { items, mode } = api.scan();
+  assert.equal(mode, 'print');
+  assert.deepEqual(items.map((i) => i.name), ['114845765 - CA Kitchen LENQ7 CAD', '115070995 - Born to Run Retention Fee']);
+  const clicked = [];
+  for (const id of ['tpl-next', 'coop-next-a', 'scs-next-a']) {
+    window.document.getElementById(id).addEventListener('click', () => clicked.push(id));
+  }
+  api.goNextPage();
+  assert.deepEqual(clicked, ['coop-next-a']);
+});
+
+test('uses the visible tab when another tab keeps its table in the page', () => {
+  const api = inject(load(CANADA('scs')));
+  assert.deepEqual(api.scan().items.map((i) => i.agreementId), ['200000001']);
+});
+
 test('injecting twice keeps a single instance', () => {
   const window = load(TABLE);
   const first = inject(window);
