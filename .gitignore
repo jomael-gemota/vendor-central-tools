@@ -1,3 +1,11 @@
+node_modules/
+dist/
+*.zip
+*.crx
+*.pem
+.DS_Store
+
+# From the GitHub repo
 # Logs
 logs
 *.log

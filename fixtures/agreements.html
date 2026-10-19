@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Agreements | Vendor Central (mock)</title>
+    <style>
+      body { font: 13px Arial, sans-serif; margin: 0; color: #111; background: #fff; }
+      header { background: #232f3e; color: #fff; padding: 10px 24px; }
+      header a { color: #fff; margin-right: 16px; text-decoration: none; }
+      main { padding: 16px 64px; }
+      .banner { background: #fff7e6; padding: 6px 10px; margin-bottom: 12px; font-size: 12px; }
+      .toolbar { display: flex; justify-content: space-between; border-bottom: 1px solid #ddd; padding-bottom: 8px; }
+      .a-tab-heading { display: inline-block; padding: 10px 18px; cursor: pointer; }
+      .a-tab-heading.a-active { border-bottom: 2px solid #e77600; font-weight: bold; }
+      table { border-collapse: collapse; width: 100%; margin-top: 8px; border: 1px solid #ddd; }
+      th { font-weight: bold; vertical-align: top; padding: 10px 8px; text-align: center; }
+      td { border-top: 1px solid #ddd; padding: 12px 8px; vertical-align: top; }
+      .a-link-normal { color: #0066c0; text-decoration: none; }
+      .a-pagination { list-style: none; display: flex; gap: 4px; padding: 0; margin: 16px 0; justify-content: center; }
+      .a-pagination li { border: 1px solid #ddd; border-radius: 3px; }
+      .a-pagination li a, .a-pagination li.a-disabled { display: block; padding: 6px 12px; color: #111; text-decoration: none; }
+      .a-pagination li.a-selected { border-color: #e77600; font-weight: bold; }
+      .a-pagination li.a-disabled { color: #aaa; }
+      .a-modal-scroller { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); display: none; }
+      .a-modal-scroller.open { display: block; }
+      .a-popover-modal { background: #fff; width: 720px; margin: 60px auto; border-radius: 6px; box-shadow: 0 4px 20px #0006; }
+      .a-popover-header { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; background: #f0f2f2; border-bottom: 1px solid #ddd; }
+      .a-popover-inner { padding: 16px; max-height: 60vh; overflow: auto; }
+      .a-popover-footer { padding: 12px 16px; border-top: 1px solid #ddd; text-align: right; }
+      .a-button { position: relative; display: inline-block; border: 1px solid #adb1b8; border-radius: 3px; background: #f0f1f4; }
+      .a-button-inner { display: block; position: relative; padding: 0 14px; line-height: 29px; }
+      .a-button-input { position: absolute; inset: 0; opacity: 0.01; width: 100%; height: 100%; cursor: pointer; }
+      .a-button-close { border: 0; background: none; font-size: 20px; cursor: pointer; }
+      .spinner { color: #888; }
+      @media print {
+        body.printing-agreement > *:not(.a-modal-scroller) { display: none !important; }
+        body.printing-agreement .a-modal-scroller { position: static; background: none; display: block; }
+        body.printing-agreement .a-popover-modal { box-shadow: none; margin: 0; width: auto; }
+        body.printing-agreement .a-popover-inner { max-height: none; overflow: visible; }
+        body.printing-agreement .a-popover-footer, body.printing-agreement .a-button-close { display: none; }
+      }
+    </style>
+  </head>
+  <body>
+    <header><a href="/vcnext/finance">Payments</a><a href="/vcnext/finance#agreements">Agreements</a></header>
+    <main>
+      <div class="banner">Mock page for local testing of the extension. Not affiliated with Amazon.</div>
+      <iframe src="/vcnext/notifications" title="Notifications" style="width:100%;height:40px;border:0"></iframe>
+      <div class="banner">
+        <table><tr><td>Last refreshed</td><td id="clock"></td></tr></table>
+        <span id="tip">Tip 1 of 3</span> <button type="button" id="tip-next">Next</button>
+      </div>
+      <div class="toolbar">
+        <span id="total">7 total agreements</span>
+        <label>Sort by : <select><option>Effective date</option></select></label>
+      </div>
+      <div class="a-tabs">
+        <span class="a-tab-heading a-active">CoOp</span>
+        <span class="a-tab-heading">Purchasing terms</span>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Title</th><th>Agreement ID</th><th>Related Agreement ID</th><th>Effective date</th>
+            <th>Expiry date</th><th>Vendor code</th><th>Funding Type</th><th>Status</th>
+            <th>Est. auto-renewal date</th><th>Previously Signed</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <ul class="a-pagination" id="pager"></ul>
+    </main>
+
+    <div class="a-modal-scroller" id="modal">
+      <div class="a-popover-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <div class="a-popover-header">
+          <h4 id="modal-title">Agreement</h4>
+          <button class="a-button-close" data-action="a-popover-close" aria-label="Close">×</button>
+        </div>
+        <div class="a-popover-inner" id="modal-body"></div>
+        <div class="a-popover-footer">
+          <span class="a-button" id="print-button" hidden>
+            <span class="a-button-inner">
+              <input class="a-button-input" type="submit" aria-labelledby="print-label" />
+              <span class="a-button-text" id="print-label">Print</span>
+            </span>
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const savedOpen = window.open.bind(window);
+      // Unrelated widgets that keep changing, like the banners and timers on the real page.
+      setInterval(() => (document.getElementById('clock').textContent = new Date().toISOString()), 250);
+      let tip = 1;
+      document.getElementById('tip-next').addEventListener('click', () => {
+        tip = (tip % 3) + 1;
+        document.getElementById('tip').textContent = `Tip ${tip} of 3`;
+      });
+      const pages = [
+        [
+          ['Halloween US Kitchen FLEXIBLE_ASIN_BASED LENK9 2026-10-17 to 2026-10-29 USD', '114968885', 'Oct 17, 2026', 'Oct 29, 2026', 'LENK9', 'Vendor-Funded Sales Discount', 'window'],
+          ['PBDD Batch 2 US Kitchen FLEXIBLE_ASIN_BASED LENK9 2026-10-06 to 2026-10-07 USD', '114490565', 'Oct 6, 2026', 'Oct 7, 2026', 'LENK9', 'Vendor-Funded Sales Discount', 'tab-noprint'],
+          ['US Kitchen PBDD FLEXIBLE_ASIN_BASED LENK9 2026-09-26 to 2026-10-09 USD', '112613220', 'Sep 26, 2026', 'Oct 9, 2026', 'LENK9', 'Vendor-Funded Sales Discount', 'iframe'],
+        ],
+        [
+          ['Vine B0HJC3HPCV 30 units; B0DJS5BXCF 17 units ... - 7936.4127 USD', '114409605', 'Sep 1, 2026', 'Sep 30, 2026', '0Q6RF', 'Straight Payment', 'tab-noprint'],
+          ['Prime Day 2026 US Kitchen FLEXIBLE_ASIN_BASED LENK9 USD', '113002841', 'Jul 8, 2026', 'Jul 11, 2026', 'LENK9', 'Vendor-Funded Sales Discount', 'tab-print'],
+          ['Back to School US Kitchen LENK9 2026-08-01 to 2026-08-15 USD', '112998310', 'Aug 1, 2026', 'Aug 15, 2026', 'LENK9', 'Vendor-Funded Sales Discount', 'window'],
+        ],
+        [['Spring Clean US Kitchen LENK9 2026-03-01 to 2026-03-20 USD', '109876543', 'Mar 1, 2026', 'Mar 20, 2026', 'LENK9', 'Straight Payment', 'iframe']],
+      ];
+      let page = 0;
+      let current = null;
+
+      function agreementHtml(row) {
+        const [title, id, start, end, vendor, funding] = row;
+        return `
+          <h2 style="margin-top:0">${title}</h2>
+          <p><b>Agreement ID:</b> ${id} &nbsp; <b>Vendor code:</b> ${vendor}</p>
+          <p><b>Effective:</b> ${start} &nbsp; <b>Expires:</b> ${end} &nbsp; <b>Funding type:</b> ${funding}</p>
+          <h3>Terms</h3>
+          <p>Vendor agrees to fund the promotion described above for all eligible ASINs during the
+          agreement period. Amounts are invoiced against the vendor code listed.</p>
+          <p>This agreement was accepted electronically in Vendor Central.</p>`;
+      }
+
+      const products = [
+        ['B0000CF7JZ', 'Oneida Satin Sand Dune 45-Piece 18/0 Silverware Set for 8, Flatware', '$18.06'],
+        ['B00C9Q48FQ', 'Lenox 837370 Adorn Crystal Ring Holder, 0.5 LB, Clear', '$6.22'],
+        ['B00EUT0OAI', 'Oneida Flatware Flight Dinner Forks 18/0 Silverware Set for 6', '$2.31'],
+        ['B00MZGNGL2', 'Oneida Flatware Flight Teaspoons 18/0 Silverware Set for 6', '$2.45'],
+        ['B086LKT9RJ', 'Lenox Butterfly Meadow Porcelain Handle Cheese Spreader Set, 2-Piece', '$1.73'],
+        ['B0CSSJ5LGS', 'Lenox Peanuts Great Pumpkin Halloween Figural Candy Dish', '$3.38'],
+        ['B0DBV348MH', 'Lenox Great Pumpkin Halloween Accent Plates, Appetizer Plate Set for 4', '$8.40'],
+        ['B0DVX7FBYB', 'Lenox The Great Pumpkin Halloween Porcelain Mug Set for 4', '$5.34'],
+        ['B0DVX7FBYG', 'Lenox Nightmare Before Christmas Halloween Accent Plates', '$12.14'],
+        ['B0DVXH8ZSK', 'Lenox Nightmare Before Christmas Porcelain Halloween Mug Set for 4', '$4.35'],
+        ['B0F1W5TPF9', 'Lenox Butterfly Meadow Glass Food Storage Containers with Lids, 8-Piece', '$9.55'],
+        ['B0FBZSCFX6', 'Oneida Vintro Halloween 4-Piece Accent Plates, Appetizer Plate Set for 4', '$1.65'],
+        ['B0G8LD2FY7', 'Oneida Vintro Halloween Tidbit Plates Set Of 4, Service For 4', '$1.72'],
+        ['B0GM563X1B', 'Lenox Haunted Village Accent Plates, Set Of 4, Assorted, Service For 4', '$3.97'],
+        ['B0GM5734NG', 'Lenox Halloween Ghost Candy Bowl', '$3.15'],
+        ['B0GM5F94NT', 'Lenox Halloween Mummy Candy Bowl', '$3.15'],
+      ];
+
+      function printDocument(row) {
+        const [title, id, start, end] = row;
+        const lines = products
+          .map((p, i) => `<tr><td>${i + 1}</td><td>${p[0]}</td><td>${p[1]}</td><td>${p[2]}</td></tr>`)
+          .join('');
+        return `<!doctype html><html><head><title>Agreement ${id}</title>
+          <style>
+            body{font:11px Arial;margin:24px auto;max-width:760px}
+            h2{text-align:center} table{border-collapse:collapse;margin:12px auto}
+            td,th{border:1px solid #999;padding:4px 6px}
+          </style></head>
+          <body>
+            <div style="border:1px solid #ccc;width:120px;height:34px">Amazon.com</div>
+            <h2>Promotional Allowance Agreement: Agreement #${id}</h2>
+            <p>This confirms the agreement ("Agreement") of LENOX ("Vendor" or "you") to pay Amazon.com
+            Services LLC and its affiliates the special promotional allowance for the products
+            described below ("Products").</p>
+            <p>Promotion Period Start Date: ${start}<br>Promotion Period End Date: ${end}<br>
+            Payment Method: Amz Deduct from Payment</p>
+            <p><b>${title}</b></p>
+            <table><tr><th>Num</th><th>Product ASIN</th><th>Product Name</th><th>Discount in dollars</th></tr>${lines}</table>
+            <ul><li>These discounts (collectively, the "Promotional Allowance") apply to all Product
+            orders that customers place with us during the Promotion Period.</li></ul>
+          </body></html>`;
+      }
+
+      function openAgreement(row) {
+        current = row;
+        document.getElementById('modal-title').textContent = `Agreement ${row[1]}`;
+        document.getElementById('modal-body').innerHTML = '<p class="spinner">Loading agreement…</p>';
+        document.getElementById('print-button').hidden = true;
+        document.getElementById('modal').classList.add('open');
+        setTimeout(() => {
+          document.getElementById('modal-body').innerHTML = agreementHtml(row);
+          document.getElementById('print-button').hidden = false;
+        }, 700);
+      }
+
+      function closeAgreement() {
+        document.getElementById('modal').classList.remove('open');
+        current = null;
+        // Like the real page, closing an agreement redraws the table with new row elements.
+        setTimeout(render, 200);
+      }
+
+      document.querySelector('.a-button-close').addEventListener('click', closeAgreement);
+      document.addEventListener('keydown', (e) => e.key === 'Escape' && closeAgreement());
+
+      document.querySelector('#print-button .a-button-input').addEventListener('click', (e) => {
+        e.preventDefault();
+        const mode = current[6];
+        if (mode === 'window') {
+          document.body.classList.add('printing-agreement');
+          window.print();
+          setTimeout(() => document.body.classList.remove('printing-agreement'), 1500);
+        } else if (mode === 'tab-print' || mode === 'tab-noprint') {
+          const row = current;
+          const w = savedOpen('', '_blank');
+          if (!w) return alert('Popup blocked');
+          const fill = () => {
+            w.document.write(printDocument(row));
+            w.document.close();
+            if (mode === 'tab-print') w.print();
+          };
+          if (mode === 'tab-print') fill();
+          else setTimeout(fill, 900);
+        } else {
+          const frame = document.createElement('iframe');
+          frame.style.cssText = 'position:fixed;width:0;height:0;border:0';
+          document.body.append(frame);
+          frame.contentDocument.write(printDocument(current));
+          frame.contentDocument.close();
+          frame.contentWindow.print();
+          setTimeout(() => frame.remove(), 1500);
+        }
+      });
+
+      function render() {
+        const tbody = document.getElementById('rows');
+        tbody.replaceChildren();
+        for (const row of pages[page]) {
+          const [title, id, start, end, vendor, funding] = row;
+          const tr = document.createElement('tr');
+          const cells = [null, id, '', start, end, vendor, funding, 'Accepted', 'NA', ''];
+          cells.forEach((text, i) => {
+            const td = document.createElement('td');
+            if (i === 0) {
+              const a = document.createElement('a');
+              a.href = '#';
+              a.className = 'a-link-normal';
+              a.textContent = title;
+              a.addEventListener('click', (e) => {
+                e.preventDefault();
+                openAgreement(row);
+              });
+              td.append(a);
+            } else {
+              td.textContent = text;
+            }
+            tr.append(td);
+          });
+          tbody.append(tr);
+        }
+
+        const pager = document.getElementById('pager');
+        pager.replaceChildren();
+        const item = (label, cls, onClick) => {
+          const li = document.createElement('li');
+          li.className = cls;
+          if (onClick) {
+            const a = document.createElement('a');
+            a.href = '#';
+            a.innerHTML = label;
+            a.addEventListener('click', (e) => {
+              e.preventDefault();
+              onClick();
+            });
+            li.append(a);
+          } else {
+            li.innerHTML = label;
+          }
+          pager.append(li);
+        };
+        item('←<span class="a-letter-space"></span>Previous', page === 0 ? 'a-disabled' : 'a-normal', page === 0 ? null : () => go(page - 1));
+        pages.forEach((_, i) => item(String(i + 1), i === page ? 'a-selected' : 'a-normal', i === page ? null : () => go(i)));
+        const last = page === pages.length - 1;
+        item('Next<span class="a-letter-space"></span>→', last ? 'a-disabled a-last' : 'a-last', last ? null : () => go(page + 1));
+      }
+
+      function go(target) {
+        document.getElementById('rows').innerHTML = '<tr><td colspan="10" class="spinner">Loading…</td></tr>';
+        setTimeout(() => {
+          page = target;
+          render();
+        }, 600);
+      }
+
+      render();
+    </script>
+  </body>
+</html>
