@@ -497,9 +497,7 @@
   // A numbered pager without a Next control: click the number after the current one.
   function nextPageNumber(root) {
     for (const pager of deepQueryAll(root, PAGER_SELECTOR)) {
-      const current = deepQueryAll(pager, '[aria-current="page"], [aria-current="true"], .a-selected, [class*="selected" i], [class*="active" i], [class*="current" i]')
-        .map((el) => Number(deepText(el)))
-        .find((n) => Number.isInteger(n) && n > 0);
+      const current = currentNumberIn(pager);
       if (!current) continue;
       const target = deepQueryAll(pager, `${BUTTON_SELECTOR}, a`).find(
         (el) => !isDisabledControl(el) && deepText(el) === String(current + 1),
@@ -576,6 +574,84 @@
     return { ok: true, description: describe(el) };
   }
 
+  const CURRENT_PAGE_SELECTOR =
+    '[aria-current="page"], [aria-current="true"], .a-selected, [class*="selected" i], [class*="active" i], [class*="current" i]';
+
+  function currentNumberIn(pager) {
+    return (
+      deepQueryAll(pager, CURRENT_PAGE_SELECTOR)
+        .map((el) => Number(deepText(el)))
+        .find((n) => Number.isInteger(n) && n > 0) || null
+    );
+  }
+
+  // The pager that belongs to the Agreements table: nearest to it, not in a hidden
+  // tab or template, and showing a current page number.
+  function findTablePager() {
+    if (!agreementTable || !agreementTable.isConnected) scanAgreementTable({ register: false });
+    const hiddenArea = (el) => Boolean(closestDeep(el, '[aria-hidden="true"], .aok-hidden, [hidden]'));
+    let scope = agreementTable && agreementTable.isConnected ? agreementTable : null;
+    for (let level = 0; level < 8 && scope; level++) {
+      const pager = deepQueryAll(scope, STRICT_PAGER_SELECTOR).find((p) => !hiddenArea(p) && currentNumberIn(p));
+      if (pager) return pager;
+      scope = parentDeep(scope);
+    }
+    return null;
+  }
+
+  function currentPage() {
+    const pager = findTablePager();
+    return pager ? currentNumberIn(pager) : null;
+  }
+
+  function findPreviousControl(pager) {
+    return (
+      deepQueryAll(pager, `${BUTTON_SELECTOR}, a`).find(
+        (el) => !isDisabledControl(el) && /^(?:[←‹«<]\s*)?(previous|prev)(?: page)?$/i.test(deepText(el)),
+      ) || null
+    );
+  }
+
+  // One step towards page `target`: the shown page number closest to it, or
+  // Next / Previous when none gets closer (pagers only show a few numbers).
+  function pageStepControl(target) {
+    const pager = findTablePager();
+    if (!pager) return { error: 'no-pager' };
+    const current = currentNumberIn(pager);
+    if (current === target) return { done: true, current };
+    const links = deepQueryAll(pager, `${BUTTON_SELECTOR}, a`)
+      .filter((el) => !isDisabledControl(el))
+      .map((el) => ({ el, n: Number(deepText(el)) }))
+      .filter((l) => Number.isInteger(l.n) && l.n > 0 && l.n !== current);
+    const best = links.sort((a, b) => Math.abs(a.n - target) - Math.abs(b.n - target))[0];
+    if (best && Math.abs(best.n - target) < Math.abs(current - target)) {
+      return { el: best.el, current, description: `page ${best.n}` };
+    }
+    const arrow = target > current ? findNextControl() : findPreviousControl(pager);
+    if (!arrow) return { error: 'out-of-range', current };
+    return { el: arrow, current, description: target > current ? 'Next' : 'Previous' };
+  }
+
+  function pageStepTarget(target) {
+    const { el, ...step } = pageStepControl(target);
+    if (!el) return { ok: false, ...step };
+    el.scrollIntoView({ block: 'center' });
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    const hit = rect.width && rect.height ? document.elementFromPoint(x, y) : null;
+    const reachable = Boolean(hit && (el.contains(hit) || hit.contains(el)));
+    return withTopPoint({ ok: true, x, y, reachable, ...step });
+  }
+
+  function clickPageStep(target) {
+    const { el, ...step } = pageStepControl(target);
+    if (!el) return { ok: false, ...step };
+    el.scrollIntoView({ block: 'center' });
+    el.click();
+    return { ok: true, ...step };
+  }
+
   function pageState() {
     const rows = deepQueryAll(document, ROW_SELECTOR).slice(0, 200).map(deepText).filter(Boolean);
     const links = deepQueryAll(document, LINK_SELECTOR)
@@ -587,6 +663,7 @@
       rows: rows.length,
       agreements: agreementRows.length,
       agreementKey: agreementRows.map((r) => r.agreementId || r.name).join('|'),
+      pageNumber: agreementRows.length ? currentPage() : null,
     };
   }
 
@@ -599,6 +676,9 @@
     clickItem,
     goNextPage,
     nextTarget,
+    currentPage,
+    pageStepTarget,
+    clickPageStep,
     signature,
     pageState,
     modalState,

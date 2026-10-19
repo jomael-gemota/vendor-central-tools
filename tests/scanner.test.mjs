@@ -347,6 +347,58 @@ test('uses the visible tab when another tab keeps its table in the page', () => 
   assert.deepEqual(api.scan().items.map((i) => i.agreementId), ['200000001']);
 });
 
+const PAGER = (current, shown, last) => `<section>${AGREEMENTS}
+  <div class="aok-hidden"><ul class="a-pagination"><li class="a-selected"><a href="#">9</a></li></ul></div>
+  <ul class="a-pagination">
+    <li class="${current === 1 ? 'a-disabled' : 'a-normal'}">${current === 1 ? '← Previous' : '<a href="javascript:;" id="prev">← Previous</a>'}</li>
+    ${shown.map((n) => (n === current
+      ? `<li class="a-selected"><a href="javascript:;" aria-current="page">${n}</a></li>`
+      : n === '..' ? '<li class="a-disabled">..</li>' : `<li class="a-normal"><a href="javascript:;" id="p${n}">${n}</a></li>`)).join('')}
+    <li class="${current === last ? 'a-disabled' : 'a-normal'}">${current === last ? 'Next →' : '<a href="javascript:;" id="next">Next →</a>'}</li>
+  </ul></section>`;
+
+function clicksOn(window) {
+  const clicked = [];
+  window.document.querySelectorAll('a[id]').forEach((a) => a.addEventListener('click', () => clicked.push(a.id)));
+  return clicked;
+}
+
+test('reads the current page number from the table pager, ignoring hidden copies', () => {
+  const api = inject(load(PAGER(3, [1, 2, 3, 4, '..', 44], 44)));
+  assert.equal(api.raw.currentPage(), 3);
+  assert.equal(api.pageState().pageNumber, 3);
+});
+
+test('steps towards a start page through the closest shown page number', () => {
+  const window = load(PAGER(1, [1, 2, 3, '..', 44], 44));
+  const clicked = clicksOn(window);
+  const api = inject(window);
+  assert.equal(api.raw.clickPageStep(3).description, 'page 3');
+  assert.equal(api.raw.clickPageStep(40).description, 'page 44');
+  assert.deepEqual(clicked, ['p3', 'p44']);
+});
+
+test('uses Next or Previous when no shown number is closer, and stops at the end', () => {
+  const window = load(PAGER(3, [1, 2, 3, 4, '..', 44], 44));
+  const clicked = clicksOn(window);
+  const api = inject(window);
+  assert.equal(api.raw.clickPageStep(3).done, true);
+  window.document.getElementById('p4').remove();
+  window.document.getElementById('p44').remove();
+  assert.equal(api.raw.clickPageStep(20).description, 'Next');
+  window.document.getElementById('p2').remove();
+  window.document.getElementById('p1').remove();
+  assert.equal(api.raw.clickPageStep(1).description, 'Previous');
+  assert.deepEqual(clicked, ['next', 'prev']);
+
+  const end = inject(load(PAGER(44, [1, '..', 43, 44], 44)));
+  assert.deepEqual(JSON.parse(JSON.stringify(end.raw.clickPageStep(50))), {
+    ok: false,
+    error: 'out-of-range',
+    current: 44,
+  });
+});
+
 test('injecting twice keeps a single instance', () => {
   const window = load(TABLE);
   const first = inject(window);
