@@ -19,6 +19,7 @@ const referenced = [
   'src/offscreen/offscreen.html',
   'src/offscreen/offscreen.js',
   'src/lib/zip.js',
+  'src/lib/inventory-report.js',
 ].filter(Boolean);
 
 if (!manifest.permissions?.includes('debugger')) errors.push('"debugger" permission is required to print agreements to PDF');
@@ -28,7 +29,7 @@ for (const file of referenced) {
   if (!existsSync(join(root, file))) errors.push(`referenced file not found: ${file}`);
 }
 
-for (const page of [manifest.action.default_popup, 'src/offscreen/offscreen.html']) {
+for (const page of [manifest.action.default_popup, 'src/offscreen/offscreen.html', 'src/export/export.html']) {
   const html = readFileSync(join(root, page), 'utf8');
   for (const [, ref] of html.matchAll(/(?:src|href)="([^"#:]+)"/g)) {
     if (!existsSync(join(root, dirname(page), ref))) errors.push(`${page} references missing file: ${ref}`);
@@ -36,7 +37,7 @@ for (const page of [manifest.action.default_popup, 'src/offscreen/offscreen.html
 }
 
 const background = readFileSync(join(root, manifest.background.service_worker), 'utf8');
-for (const constant of ['SCANNER_FILE', 'PRINT_HOOK_FILE', 'OFFSCREEN_URL']) {
+for (const constant of ['SCANNER_FILE', 'PRINT_HOOK_FILE', 'API_HOOK_FILE', 'INVENTORY_LIB_FILE', 'OFFSCREEN_URL']) {
   const ref = background.match(new RegExp(`${constant} = '([^']+)'`));
   if (!ref || !existsSync(join(root, ref[1]))) errors.push(`background ${constant} path is invalid`);
 }

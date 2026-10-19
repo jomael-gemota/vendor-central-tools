@@ -1,6 +1,10 @@
 const SCANNER_FILE = 'src/content/scanner.js';
 const PRINT_HOOK_FILE = 'src/content/print-hook.js';
+const API_HOOK_FILE = 'src/content/api-hook.js';
+const INVENTORY_LIB_FILE = 'src/lib/inventory-report.js';
 const OFFSCREEN_URL = 'src/offscreen/offscreen.html';
+
+importScripts(`/${INVENTORY_LIB_FILE}`);
 const OPTIONS_KEY = 'optionsV2';
 const MAX_PAGES = 200;
 const CLICK_CAPTURE_MS = 12000;
@@ -967,7 +971,259 @@ async function startRun(tabId, selectedItems, options) {
   await setRun({ ...outcome, finishedAt: Date.now() });
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+const REQUEST_REPORT_PATH = '/api/retail-analytics/v1/request-report-download';
+const LIST_WORKFLOWS_PATH = '/api/retail-analytics/v1/list-report-download-workflows';
+const WORKFLOW_POLL_MS = 3000;
+const WORKFLOW_TIMEOUT_MS = 300000;
+const MAX_LIST_ERRORS = 5;
+const WEEK_RETRY_DELAYS_MS = [5000, 20000, 60000];
+const FINAL_PASS_DELAY_MS = 30000;
+const BETWEEN_WEEKS_MS = 1000;
+const SESSION_WAIT_MS = 30000;
+const SESSION_SETTLE_MS = 8000;
+const SESSION_ERRORS = [400, 401, 403];
+
+// Runs in the page's main world, so the session cookies and the headers that
+// api-hook.js recorded from the page's own calls apply. Must stay
+// self-contained. A null body replays the page's last body for that path.
+async function callRetailAnalytics(path, body) {
+  const hook = globalThis.__vcaeApiHook;
+  const captured = hook ? hook.snapshot() : { headers: {}, bodies: {} };
+  const headers = { ...captured.headers };
+  let tokenSource = Object.keys(headers).some((name) => /csrf/i.test(name)) ? 'page' : '';
+  if (!tokenSource) {
+    const meta = document.querySelector('meta[name*="csrf" i]');
+    if (meta && meta.content) {
+      headers[meta.getAttribute('name')] = meta.content;
+      tokenSource = 'meta';
+    }
+  }
+  try {
+    const res = await fetch(path, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { ...headers, accept: 'application/json', 'content-type': 'application/json' },
+      body: body === null ? captured.bodies[path] || '{}' : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+    const detail = res.ok
+      ? ''
+      : (json && (json.message || json.errorMessage || (json.error && json.error.message) || json.error)) ||
+        (json ? JSON.stringify(json) : text);
+    return { ok: res.ok, status: res.status, json, detail: String(detail || '').slice(0, 300), tokenSource };
+  } catch (err) {
+    return { ok: false, status: 0, error: err.message, tokenSource };
+  }
+}
+
+async function retailAnalytics(tabId, path, body = null) {
+  const [res] = await runInFrames(tabId, callRetailAnalytics, [path, body], [0], 'MAIN');
+  const result = res ? res.result : { ok: false, status: 0, error: 'No response from the page' };
+  if (result.ok) return result.json || {};
+  const call = path.split('/').pop();
+  const err = new Error(
+    result.error
+      ? `${call}: ${result.error}`
+      : `${call} returned HTTP ${result.status}${result.detail ? `: ${result.detail}` : ''}` +
+          (result.tokenSource ? '' : ' (no security token captured from the page yet)'),
+  );
+  err.status = result.status;
+  throw err;
+}
+
+function apiSessionState() {
+  const hook = globalThis.__vcaeApiHook;
+  if (!hook) return { hook: false, headers: 0, csrf: false };
+  const names = Object.keys(hook.snapshot().headers);
+  return { hook: true, headers: names.length, csrf: names.some((name) => /csrf/i.test(name)) };
+}
+
+async function readApiSession(tabId) {
+  const [res] = await runInFrames(tabId, apiSessionState, [], [0], 'MAIN').catch(() => []);
+  return res ? res.result : { hook: false, headers: 0, csrf: false };
+}
+
+// The dashboard only sends its security headers on its own API calls, and
+// api-hook.js only sees calls made after it loaded (an already-open tab missed
+// them when the extension was installed or reloaded), so reload the dashboard
+// and wait for it to make one.
+async function ensureApiSession(tabId, { force = false } = {}) {
+  let state = await readApiSession(tabId);
+  if (state.headers && !force) return state;
+  await logRun('Reloading the dashboard so the extension can pick up its security headers…');
+  await chrome.tabs.reload(tabId);
+  await sleep(1000);
+  await waitForTabComplete(tabId, 30000);
+  const reloadedAt = Date.now();
+  while (Date.now() < reloadedAt + SESSION_WAIT_MS) {
+    if (cancelRequested) throw new Error('Cancelled');
+    state = await readApiSession(tabId);
+    if (state.headers && (state.csrf || Date.now() > reloadedAt + SESSION_SETTLE_MS)) return state;
+    await sleep(1000);
+  }
+  await logRun("The dashboard didn't make any API calls after reloading; trying anyway.", 'error');
+  return state;
+}
+
+async function exportWeekWithRetries(tabId, writerTabId, market, week, range) {
+  let error = null;
+  for (let attempt = 0; attempt <= WEEK_RETRY_DELAYS_MS.length; attempt++) {
+    if (cancelRequested) throw new Error('Cancelled');
+    try {
+      return { ok: true, ...(await exportInventoryWeek(tabId, writerTabId, market, week)) };
+    } catch (err) {
+      if (err.fatal || err.message === 'Cancelled') throw err;
+      error = err;
+      if (attempt === WEEK_RETRY_DELAYS_MS.length) break;
+      await logRun(`Week ${range} failed (${err.message}); retrying…`);
+      if (SESSION_ERRORS.includes(err.status)) await ensureApiSession(tabId, { force: true });
+      await sleep(WEEK_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+  if (error.status === 401 || error.status === 403) {
+    error.message =
+      `${error.message}. Vendor Central keeps refusing the requests: make sure you're signed in ` +
+      'to the right account, then click Export again.';
+    error.fatal = true;
+    throw error;
+  }
+  return { ok: false, error: error.message };
+}
+
+// Chrome shows a Save As window for every chrome.downloads call while "Ask where
+// to save each file" is on, so the export tab writes the CSVs into the folder
+// the user picked instead.
+async function writeInventoryCsv(writerTabId, market, saveAs, url) {
+  const res = await chrome.runtime
+    .sendMessage({ type: 'fs-write-csv', writerTabId, market, saveAs, url })
+    .catch(() => null);
+  if (!res || res.fatal) {
+    const err = new Error(
+      (res && res.error) || "The export tab was closed, so the CSVs can't be saved. Click Export in the extension to start again.",
+    );
+    err.fatal = true;
+    throw err;
+  }
+  if (!res.ok) throw new Error(`Saving the CSV failed: ${res.error}`);
+}
+
+async function exportInventoryWeek(tabId, writerTabId, marketId, week) {
+  const { buildReportRequest, savedFileNameFor, pickWorkflow, workflowState } = globalThis.VcaeInventory;
+  const request = buildReportRequest(marketId, week);
+  const saveAs = savedFileNameFor(marketId, week);
+  const requestedAt = Date.now();
+  const { referenceId } = await retailAnalytics(tabId, REQUEST_REPORT_PATH, request);
+  const target = { fileName: request.fileName, referenceId, requestedAt };
+  let listErrors = 0;
+  while (Date.now() < requestedAt + WORKFLOW_TIMEOUT_MS) {
+    if (cancelRequested) throw new Error('Cancelled');
+    await sleep(WORKFLOW_POLL_MS);
+    let workflows;
+    try {
+      ({ workflows } = await retailAnalytics(tabId, LIST_WORKFLOWS_PATH));
+      listErrors = 0;
+    } catch (err) {
+      if (err.fatal || ++listErrors >= MAX_LIST_ERRORS) throw err;
+      continue;
+    }
+    const workflow = pickWorkflow(workflows, target);
+    const state = workflowState(workflow);
+    if (state === 'failed') throw new Error(`Amazon reported the export as ${workflow.status}.`);
+    if (state === 'complete') {
+      await writeInventoryCsv(writerTabId, marketId, saveAs, workflow.reportDataUrl);
+      return { saveAs };
+    }
+  }
+  throw new Error(`The report wasn't ready after ${WORKFLOW_TIMEOUT_MS / 60000} minutes.`);
+}
+
+async function startInventoryRun(tabId, { writerTabId, folderName, market, weeks }) {
+  cancelRequested = false;
+  const { MARKETS } = globalThis.VcaeInventory;
+  const folder = `${folderName}/${market}`;
+  await chrome.storage.session.set({
+    run: {
+      status: 'running',
+      mode: 'inventory',
+      tabId,
+      folder,
+      total: weeks.length,
+      done: 0,
+      failed: 0,
+      current: '',
+      log: [],
+      startedAt: Date.now(),
+    },
+  });
+
+  let done = 0;
+  let failed = 0;
+  let failedWeeks = [];
+  let outcome = { status: 'finished' };
+  const range = (week) => `${week.startDate} to ${week.endDate}`;
+  try {
+    await chrome.scripting
+      .executeScript({ target: { tabId }, files: [API_HOOK_FILE], world: 'MAIN' })
+      .catch(() => {});
+    await logRun(
+      `Exporting ${weeks.length} week(s) of ${MARKETS[market].label} inventory, ` +
+        `${weeks[0].startDate} to ${weeks[weeks.length - 1].endDate}.`,
+    );
+    await ensureApiSession(tabId);
+
+    for (const week of weeks) {
+      if (cancelRequested) throw new Error('Cancelled');
+      await setRun({ current: range(week) });
+      const result = await exportWeekWithRetries(tabId, writerTabId, market, week, range(week));
+      if (result.ok) {
+        done++;
+        await logRun(`Saved ${folder}/${result.saveAs}`);
+      } else {
+        failed++;
+        failedWeeks.push(week);
+        await logRun(`Failed week ${range(week)}: ${result.error}`, 'error');
+      }
+      await setRun({ done, failed });
+      await sleep(BETWEEN_WEEKS_MS);
+    }
+
+    if (failedWeeks.length) {
+      await logRun(`Trying the ${failedWeeks.length} failed week(s) once more…`);
+      await sleep(FINAL_PASS_DELAY_MS);
+      await ensureApiSession(tabId, { force: true });
+      const stillFailed = [];
+      for (const week of failedWeeks) {
+        if (cancelRequested) throw new Error('Cancelled');
+        await setRun({ current: range(week) });
+        const result = await exportWeekWithRetries(tabId, writerTabId, market, week, range(week));
+        if (result.ok) {
+          done++;
+          failed--;
+          await logRun(`Saved ${folder}/${result.saveAs} (on the final pass)`);
+        } else {
+          stillFailed.push(week);
+          await logRun(`Failed week ${range(week)} again: ${result.error}`, 'error');
+        }
+        await setRun({ done, failed });
+        await sleep(BETWEEN_WEEKS_MS);
+      }
+      failedWeeks = stillFailed;
+    }
+  } catch (err) {
+    outcome = { status: err.message === 'Cancelled' ? 'cancelled' : 'error', error: err.message };
+    await logRun(outcome.status === 'cancelled' ? 'Stopped by you.' : `Stopped: ${err.message}`, 'error');
+  }
+  if (failedWeeks.length) await logRun(`Weeks to export again: ${failedWeeks.map(range).join(', ')}`, 'error');
+  await setRun({ ...outcome, current: '', finishedAt: Date.now() });
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg.type !== 'string' || msg.type.startsWith('zip-')) return false;
   (async () => {
     switch (msg.type) {
@@ -985,6 +1241,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         const options = { ...(await getOptions()), ...(msg.options || {}) };
         startRun(msg.tabId, msg.items, options);
         return { ok: true };
+      }
+      case 'inventory-export': {
+        const { run } = await chrome.storage.session.get('run');
+        if (run && (run.status === 'running' || run.status === 'zipping')) {
+          return { ok: false, error: 'A run is already in progress.' };
+        }
+        const { MARKETS, weeksBetween } = globalThis.VcaeInventory;
+        if (!MARKETS[msg.market]) return { ok: false, error: `Unknown market: ${msg.market}` };
+        const weeks = weeksBetween(msg.start, msg.end);
+        if (!weeks.length) return { ok: false, error: 'No full Monday–Sunday week falls between those dates.' };
+        if (!sender.tab || !msg.folderName) return { ok: false, error: 'Start the export from the export tab.' };
+        startInventoryRun(msg.tabId, { writerTabId: sender.tab.id, folderName: msg.folderName, market: msg.market, weeks });
+        return { ok: true, weeks: weeks.length };
       }
       case 'cancel':
         cancelRequested = true;

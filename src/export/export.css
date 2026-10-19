@@ -1,0 +1,9 @@
+body {
+  width: auto;
+  max-width: 560px;
+  margin: 0 auto;
+}
+
+.log {
+  max-height: 360px;
+}
