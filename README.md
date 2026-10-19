@@ -102,6 +102,15 @@ buttons. A custom CSS selector under Options can point it at specific links or b
 
 ## Troubleshooting
 
+- **The list shows buttons and links instead of your agreements** (for example on a
+  Canada or other non-US account): that page's agreements table isn't recognised yet. Open the
+  Agreements page, click **Save page HTML for support** in the popup, and send the downloaded
+  `vendor-central-page-html.txt`. It contains the page and every frame inside it (Vendor
+  Central loads some agreement lists inside an embedded frame, which "Copy element" in
+  DevTools leaves out). Scripts and styles are removed; the agreement titles and IDs on screen
+  are included. The extension never clicks Accept, Sign, Approve or Decline controls, the
+  Action Center cards, or footer links.
+
 - **"The agreement window did not open (no Print button appeared)":** the title link didn't
   open a window with a Print button within 20 seconds. Check that clicking the title by hand
   opens it, then rerun.
