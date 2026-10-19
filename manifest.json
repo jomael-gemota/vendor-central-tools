@@ -55,7 +55,8 @@
         "https://vendorcentral.amazon.in/*"
       ],
       "js": [
-        "src/content/print-hook.js"
+        "src/content/print-hook.js",
+        "src/content/api-hook.js"
       ],
       "run_at": "document_start",
       "all_frames": true,
