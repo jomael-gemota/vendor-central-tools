@@ -120,6 +120,15 @@ h1 {
   font-size: 12px;
 }
 
+.btn.wide-link {
+  display: block;
+  width: 100%;
+  margin-top: 8px;
+  border-color: transparent;
+  color: var(--muted, #5f6b7a);
+  text-decoration: underline;
+}
+
 .btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;

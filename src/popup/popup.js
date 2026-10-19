@@ -149,6 +149,59 @@ async function scan() {
   }
 }
 
+// Runs inside each frame of the page. Copying <body> from DevTools misses both
+// iframes (Vendor Central loads some agreement lists in one) and shadow DOM.
+function collectFrameHtml() {
+  const roots = [];
+  const walk = (root) => {
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) {
+        roots.push(el.shadowRoot);
+        walk(el.shadowRoot);
+      }
+    }
+  };
+  walk(document);
+  let html;
+  try {
+    html = document.documentElement.getHTML({ shadowRoots: roots });
+  } catch {
+    html = document.documentElement.innerHTML;
+  }
+  html = html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '<script></script>')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '<style></style>');
+  return { url: location.href, name: window.name, title: document.title, html };
+}
+
+async function saveHtml() {
+  showError('');
+  const btn = $('save-html');
+  btn.disabled = true;
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: state.tab.id, allFrames: true },
+      func: collectFrameHtml,
+    });
+    const parts = results
+      .filter((r) => r.result)
+      .map((r) => {
+        const { url, name, title, html } = r.result;
+        return `===== Frame ${r.frameId}${name ? ` "${name}"` : ''}: ${url} (${title}) =====\n<html>${html}</html>\n`;
+      });
+    const blob = new Blob([parts.join('\n')], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    await chrome.downloads.download({ url, filename: 'vendor-central-page-html.txt', saveAs: false });
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    btn.textContent = `Saved ${parts.length} frame(s) to Downloads`;
+  } catch (err) {
+    showError(friendlyError(err.message));
+  } finally {
+    btn.disabled = false;
+    setTimeout(() => (btn.textContent = 'Save page HTML for support'), 4000);
+  }
+}
+
 async function download() {
   showError('');
   const items = state.items.filter((i) => state.selected.has(i.id));
@@ -221,6 +274,7 @@ async function init() {
 
   $('scan').addEventListener('click', scan);
   $('download').addEventListener('click', download);
+  $('save-html').addEventListener('click', saveHtml);
   $('cancel').addEventListener('click', () => send({ type: 'cancel' }));
   $('clear').addEventListener('click', () => send({ type: 'clear' }).then(() => showError('')));
   $('select-all').addEventListener('change', (e) => {
