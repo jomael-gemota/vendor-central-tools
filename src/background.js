@@ -512,18 +512,16 @@ async function closeAgreementWindow(tabId, frameId) {
 // A trusted mouse click (via the debugger) counts as a user gesture, so a Print
 // button that opens a print window is not stopped by Chrome's popup blocker.
 async function clickPrintButton(tabId, frameId) {
-  if (frameId === 0) {
-    const [target] = await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.printTarget(), [], [0]);
-    if (target && target.result.ok && target.result.reachable) {
-      await attachDebugger(tabId);
-      const { x, y } = target.result;
-      // A click that ends in a real print dialog never acknowledges, so don't wait on it forever.
-      const mouse = (params) => withTimeout(cdp(tabId, 'Input.dispatchMouseEvent', { x, y, ...params }), 4000, 'busy');
-      await mouse({ type: 'mouseMoved' }).catch(() => {});
-      await mouse({ type: 'mousePressed', button: 'left', clickCount: 1 }).catch(() => {});
-      await mouse({ type: 'mouseReleased', button: 'left', clickCount: 1 }).catch(() => {});
-      return;
-    }
+  const [target] = await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.printTarget(), [], [frameId]);
+  if (target && target.result.ok && target.result.reachable) {
+    await attachDebugger(tabId);
+    const { x, y } = target.result;
+    // A click that ends in a real print dialog never acknowledges, so don't wait on it forever.
+    const mouse = (params) => withTimeout(cdp(tabId, 'Input.dispatchMouseEvent', { x, y, ...params }), 4000, 'busy');
+    await mouse({ type: 'mouseMoved' }).catch(() => {});
+    await mouse({ type: 'mousePressed', button: 'left', clickCount: 1 }).catch(() => {});
+    await mouse({ type: 'mouseReleased', button: 'left', clickCount: 1 }).catch(() => {});
+    return;
   }
   const [printed] = await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.clickPrint(), [], [frameId]);
   if (!printed || !printed.result.ok) throw new Error((printed && printed.result.error) || 'Could not click Print');
@@ -717,9 +715,8 @@ async function pageState(tabId) {
 // ignore synthetic element.click() calls.
 async function clickNextPage(tabId, { trusted }) {
   if (trusted) {
-    const [target] = await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.nextTarget(), [], [0]).catch(
-      () => [],
-    );
+    const targets = await runInFrames(tabId, () => globalThis.__vcAgreementExtractor.nextTarget()).catch(() => []);
+    const target = targets.find((t) => t.result && t.result.ok);
     if (target && target.result && target.result.ok && target.result.reachable) {
       await attachDebugger(tabId);
       const { x, y } = target.result;
