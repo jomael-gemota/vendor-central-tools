@@ -974,7 +974,7 @@ async function startRun(tabId, selectedItems, options) {
 const REQUEST_REPORT_PATH = '/api/retail-analytics/v1/request-report-download';
 const LIST_WORKFLOWS_PATH = '/api/retail-analytics/v1/list-report-download-workflows';
 const WORKFLOW_POLL_MS = 3000;
-const WORKFLOW_TIMEOUT_MS = 300000;
+const WORKFLOW_TIMEOUT_MS = 900000;
 const MAX_LIST_ERRORS = 5;
 const WEEK_RETRY_DELAYS_MS = [5000, 20000, 60000];
 const FINAL_PASS_DELAY_MS = 30000;
@@ -1079,6 +1079,7 @@ async function exportWeekWithRetries(tabId, writerTabId, market, week, range) {
       return { ok: true, ...(await exportInventoryWeek(tabId, writerTabId, market, week)) };
     } catch (err) {
       if (err.fatal || err.message === 'Cancelled') throw err;
+      if (err.timedOut) return { ok: false, timedOut: true, target: err.target, error: err.message };
       error = err;
       if (attempt === WEEK_RETRY_DELAYS_MS.length) break;
       await logRun(`Week ${range} failed (${err.message}); retrying…`);
@@ -1140,7 +1141,31 @@ async function exportInventoryWeek(tabId, writerTabId, marketId, week) {
       return { saveAs };
     }
   }
-  throw new Error(`The report wasn't ready after ${WORKFLOW_TIMEOUT_MS / 60000} minutes.`);
+  const err = new Error(`The report wasn't ready after ${WORKFLOW_TIMEOUT_MS / 60000} minutes`);
+  err.timedOut = true;
+  err.target = target;
+  throw err;
+}
+
+// Skipped weeks keep building in the Download Manager, so one more listing at
+// the end can still save the ones that finished. Returns the weeks saved.
+async function saveFinishedSkippedWeeks(tabId, writerTabId, marketId, skipped) {
+  const { pickWorkflow, workflowState, savedFileNameFor } = globalThis.VcaeInventory;
+  const { workflows } = await retailAnalytics(tabId, LIST_WORKFLOWS_PATH);
+  const saved = [];
+  for (const { week, target } of skipped) {
+    if (cancelRequested) throw new Error('Cancelled');
+    const workflow = pickWorkflow(workflows, target);
+    if (workflowState(workflow) !== 'complete') continue;
+    const saveAs = savedFileNameFor(marketId, week);
+    try {
+      await writeInventoryCsv(writerTabId, marketId, saveAs, workflow.reportDataUrl);
+      saved.push({ week, saveAs });
+    } catch (err) {
+      if (err.fatal) throw err;
+    }
+  }
+  return saved;
 }
 
 async function startInventoryRun(tabId, { writerTabId, folderName, market, weeks }) {
@@ -1165,8 +1190,14 @@ async function startInventoryRun(tabId, { writerTabId, folderName, market, weeks
   let done = 0;
   let failed = 0;
   let failedWeeks = [];
+  let skipped = [];
   let outcome = { status: 'finished' };
   const range = (week) => `${week.startDate} to ${week.endDate}`;
+  const skip = async (week, result) => {
+    failed++;
+    skipped.push({ week, target: result.target });
+    await logRun(`Skipped week ${range(week)}: ${result.error}; moving on to the next week.`, 'error');
+  };
   try {
     await chrome.scripting
       .executeScript({ target: { tabId }, files: [API_HOOK_FILE], world: 'MAIN' })
@@ -1184,6 +1215,8 @@ async function startInventoryRun(tabId, { writerTabId, folderName, market, weeks
       if (result.ok) {
         done++;
         await logRun(`Saved ${folder}/${result.saveAs}`);
+      } else if (result.timedOut) {
+        await skip(week, result);
       } else {
         failed++;
         failedWeeks.push(week);
@@ -1206,6 +1239,9 @@ async function startInventoryRun(tabId, { writerTabId, folderName, market, weeks
           done++;
           failed--;
           await logRun(`Saved ${folder}/${result.saveAs} (on the final pass)`);
+        } else if (result.timedOut) {
+          failed--;
+          await skip(week, result);
         } else {
           stillFailed.push(week);
           await logRun(`Failed week ${range(week)} again: ${result.error}`, 'error');
@@ -1215,11 +1251,30 @@ async function startInventoryRun(tabId, { writerTabId, folderName, market, weeks
       }
       failedWeeks = stillFailed;
     }
+
+    if (skipped.length) {
+      await logRun(`Checking whether the ${skipped.length} skipped week(s) have finished since…`);
+      await setRun({ current: '' });
+      const saved = await saveFinishedSkippedWeeks(tabId, writerTabId, market, skipped).catch((err) => {
+        if (err.fatal || err.message === 'Cancelled') throw err;
+        return [];
+      });
+      for (const { saveAs } of saved) {
+        done++;
+        failed--;
+        await logRun(`Saved ${folder}/${saveAs} (finished after it was skipped)`);
+      }
+      await setRun({ done, failed });
+      skipped = skipped.filter(({ week }) => !saved.some((s) => s.week === week));
+    }
   } catch (err) {
     outcome = { status: err.message === 'Cancelled' ? 'cancelled' : 'error', error: err.message };
     await logRun(outcome.status === 'cancelled' ? 'Stopped by you.' : `Stopped: ${err.message}`, 'error');
   }
-  if (failedWeeks.length) await logRun(`Weeks to export again: ${failedWeeks.map(range).join(', ')}`, 'error');
+  const missing = [...new Map([...failedWeeks, ...skipped.map((s) => s.week)].map((w) => [w.startDate, w])).values()].sort(
+    (a, b) => a.startDate.localeCompare(b.startDate),
+  );
+  if (missing.length) await logRun(`Weeks to export again: ${missing.map(range).join(', ')}`, 'error');
   await setRun({ ...outcome, current: '', finishedAt: Date.now() });
 }
 

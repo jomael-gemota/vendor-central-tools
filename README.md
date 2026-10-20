@@ -119,6 +119,12 @@ page, using the headers the dashboard itself sends. If it hasn't seen those yet 
 right after the extension was reloaded), it reloads the dashboard tab first; it does the same
 before retrying a week that got HTTP 400, 401 or 403. A failing week is retried up to three
 times (after 5 s, 20 s and 60 s), and weeks that still failed get one more pass at the end.
+Each report gets up to 15 minutes to finish in the Download Manager. A week that still isn't
+ready is skipped (not requested again) and the next week starts; at the end the Download
+Manager is checked once more, and skipped weeks that have finished by then are saved.
+
+While a run is going, its progress shows only under its own tab in the popup (**Inventory
+CSVs** or **Agreement PDFs**). Only one run can go at a time.
 
 ## How it works
 
