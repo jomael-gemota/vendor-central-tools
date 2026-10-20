@@ -24,8 +24,36 @@ const DEFAULT_OPTIONS = {
 
 let pendingClick = null;
 let cancelRequested = false;
+let runActive = false;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Chrome stops an idle service worker after ~30 s and timers don't count as
+// activity, but extension API calls do, so a run's long waits need a heartbeat.
+async function keepAliveWhile(task) {
+  runActive = true;
+  const heartbeat = setInterval(() => chrome.runtime.getPlatformInfo().catch(() => {}), 20000);
+  try {
+    return await task();
+  } finally {
+    clearInterval(heartbeat);
+    runActive = false;
+  }
+}
+
+// A worker that just started can't be running the run that session storage
+// says is in progress: the previous worker was stopped mid-run.
+const orphanCheck = (async () => {
+  const { run } = await chrome.storage.session.get('run');
+  if (!runActive && run && (run.status === 'running' || run.status === 'zipping')) {
+    const error =
+      "The extension's background stopped in the middle of the run (Chrome closed it or the extension was reloaded). Click Export or Download to start again.";
+    const log = [...(run.log || []), { message: `Stopped: ${error}`, level: 'error', at: Date.now() }].slice(-300);
+    await chrome.storage.session.set({
+      run: { ...run, status: 'error', error, current: '', log, finishedAt: Date.now(), updatedAt: Date.now() },
+    });
+  }
+})().catch(() => {});
 const today = () => new Date().toISOString().slice(0, 10);
 
 function sanitize(part, fallback = 'agreement') {
@@ -1319,6 +1347,7 @@ async function startInventoryRun(tabId, { writerTabId, folderName, market, weeks
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg.type !== 'string' || msg.type.startsWith('zip-')) return false;
   (async () => {
+    await orphanCheck;
     switch (msg.type) {
       case 'scan': {
         const options = { ...(await getOptions()), ...(msg.options || {}) };
@@ -1332,7 +1361,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return { ok: false, error: 'A download run is already in progress.' };
         }
         const options = { ...(await getOptions()), ...(msg.options || {}) };
-        startRun(msg.tabId, msg.items, options);
+        keepAliveWhile(() => startRun(msg.tabId, msg.items, options));
         return { ok: true };
       }
       case 'inventory-export': {
@@ -1345,11 +1374,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const weeks = weeksBetween(msg.start, msg.end);
         if (!weeks.length) return { ok: false, error: 'No full Monday–Sunday week falls between those dates.' };
         if (!sender.tab || !msg.folderName) return { ok: false, error: 'Start the export from the export tab.' };
-        startInventoryRun(msg.tabId, { writerTabId: sender.tab.id, folderName: msg.folderName, market: msg.market, weeks });
+        keepAliveWhile(() =>
+          startInventoryRun(msg.tabId, { writerTabId: sender.tab.id, folderName: msg.folderName, market: msg.market, weeks }),
+        );
         return { ok: true, weeks: weeks.length };
       }
       case 'cancel':
         cancelRequested = true;
+        return { ok: true };
+      case 'ping':
         return { ok: true };
       case 'clear':
         await chrome.storage.session.remove('run');
