@@ -123,6 +123,12 @@ Each report gets up to 15 minutes to finish in the Download Manager. A week that
 ready is skipped (not requested again) and the next week starts; at the end the Download
 Manager is checked once more, and skipped weeks that have finished by then are saved.
 
+The Download Manager is checked after 10 s, 15 s and 20 s, then every 30 s, with at least 2 s
+between any two requests. If Amazon answers **HTTP 429 (too many requests)**, the extension
+waits (as long as Amazon asks, otherwise 30 s, doubling up to 5 minutes) and repeats the same
+request instead of requesting the week again; the log shows each wait. Keep the dashboard's
+own Download Manager drawer closed during a run, since it polls the same list.
+
 While a run is going, its progress shows only under its own tab in the popup (**Inventory
 CSVs** or **Agreement PDFs**). Only one run can go at a time.
 
