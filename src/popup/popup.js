@@ -393,6 +393,7 @@ async function init() {
   for (const id of ['inv-market', 'inv-start', 'inv-end']) {
     $(id).addEventListener('change', saveInventory);
   }
+  await send({ type: 'ping' }).catch(() => {});
   const { run } = await chrome.storage.session.get('run');
   renderRun(run);
 
