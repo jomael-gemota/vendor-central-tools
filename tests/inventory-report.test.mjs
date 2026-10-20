@@ -2,8 +2,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 await import('../src/lib/inventory-report.js');
-const { weeksBetween, fileNameFor, savedFileNameFor, buildReportRequest, pickWorkflow, workflowState, DEFAULT_RANGE } =
-  globalThis.VcaeInventory;
+const {
+  weeksBetween,
+  fileNameFor,
+  savedFileNameFor,
+  buildReportRequest,
+  pickWorkflow,
+  workflowState,
+  pollDelayMs,
+  throttleDelayMs,
+  DEFAULT_RANGE,
+} = globalThis.VcaeInventory;
 
 test('default range is 104 Monday–Sunday weeks from 2024-10-14 to 2026-10-11', () => {
   const weeks = weeksBetween(DEFAULT_RANGE.start, DEFAULT_RANGE.end);
@@ -104,4 +113,23 @@ test('a matching referenceId wins, and statuses map to pending / failed / comple
   assert.equal(workflowState({ status: 'IN_PROGRESS' }), 'pending');
   assert.equal(workflowState({ status: 'COMPLETE' }), 'pending');
   assert.equal(workflowState({ status: 'FAILED' }), 'failed');
+});
+
+test('Download Manager checks start at 10 s and settle at every 30 s', () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 50].map(pollDelayMs), [10000, 15000, 20000, 25000, 30000, 30000]);
+  const fifteenMinutes = 900000;
+  let polls = 0;
+  for (let waited = 0; waited < fifteenMinutes; polls++) waited += pollDelayMs(polls);
+  assert.ok(polls <= 35, `${polls} checks in 15 minutes`);
+});
+
+test('a 429 waits for Retry-After, else 30 s doubling up to 5 minutes', () => {
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((n) => throttleDelayMs(n, '')), [30000, 60000, 120000, 240000, 300000, 300000]);
+  assert.equal(throttleDelayMs(1, '90'), 90000);
+  assert.equal(throttleDelayMs(1, '1'), 5000);
+  assert.equal(throttleDelayMs(1, '0'), 30000);
+  assert.equal(throttleDelayMs(1, '99999'), 600000);
+  const now = Date.parse('2026-10-20T13:00:00Z');
+  assert.equal(throttleDelayMs(2, 'Tue, 20 Oct 2026 13:02:00 GMT', now), 120000);
+  assert.equal(throttleDelayMs(2, 'not a date', now), 60000);
 });
