@@ -973,12 +973,25 @@ async function startRun(tabId, selectedItems, options) {
 
 const REQUEST_REPORT_PATH = '/api/retail-analytics/v1/request-report-download';
 const LIST_WORKFLOWS_PATH = '/api/retail-analytics/v1/list-report-download-workflows';
-const WORKFLOW_POLL_MS = 3000;
 const WORKFLOW_TIMEOUT_MS = 900000;
 const MAX_LIST_ERRORS = 5;
 const WEEK_RETRY_DELAYS_MS = [5000, 20000, 60000];
 const FINAL_PASS_DELAY_MS = 30000;
-const BETWEEN_WEEKS_MS = 1000;
+const BETWEEN_WEEKS_MS = 5000;
+const MAX_THROTTLE_STRIKES = 6;
+const MIN_CALL_GAP_MS = 2000;
+const MAX_CALL_GAP_MS = 30000;
+
+let callGapMs = MIN_CALL_GAP_MS;
+let lastCallAt = 0;
+
+async function waitOrCancel(ms) {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    if (cancelRequested) throw new Error('Cancelled');
+    await sleep(Math.min(1000, until - Date.now()));
+  }
+}
 const SESSION_WAIT_MS = 30000;
 const SESSION_SETTLE_MS = 8000;
 const SESSION_ERRORS = [400, 401, 403];
@@ -1016,17 +1029,39 @@ async function callRetailAnalytics(path, body) {
       ? ''
       : (json && (json.message || json.errorMessage || (json.error && json.error.message) || json.error)) ||
         (json ? JSON.stringify(json) : text);
-    return { ok: res.ok, status: res.status, json, detail: String(detail || '').slice(0, 300), tokenSource };
+    return {
+      ok: res.ok,
+      status: res.status,
+      json,
+      detail: String(detail || '').slice(0, 300),
+      retryAfter: res.headers.get('retry-after') || '',
+      tokenSource,
+    };
   } catch (err) {
     return { ok: false, status: 0, error: err.message, tokenSource };
   }
 }
 
+// Amazon answers HTTP 429 when calls come too fast, so calls are spaced out,
+// and a 429 waits and repeats the same call rather than failing it.
 async function retailAnalytics(tabId, path, body = null) {
-  const [res] = await runInFrames(tabId, callRetailAnalytics, [path, body], [0], 'MAIN');
-  const result = res ? res.result : { ok: false, status: 0, error: 'No response from the page' };
-  if (result.ok) return result.json || {};
   const call = path.split('/').pop();
+  let result;
+  for (let strikes = 1; ; strikes++) {
+    await waitOrCancel(lastCallAt + callGapMs - Date.now());
+    lastCallAt = Date.now();
+    const [res] = await runInFrames(tabId, callRetailAnalytics, [path, body], [0], 'MAIN');
+    result = res ? res.result : { ok: false, status: 0, error: 'No response from the page' };
+    if (result.ok) {
+      callGapMs = Math.max(MIN_CALL_GAP_MS, Math.round(callGapMs * 0.9));
+      return result.json || {};
+    }
+    if (result.status !== 429 || strikes >= MAX_THROTTLE_STRIKES) break;
+    callGapMs = Math.min(MAX_CALL_GAP_MS, callGapMs * 2);
+    const wait = globalThis.VcaeInventory.throttleDelayMs(strikes, result.retryAfter);
+    await logRun(`Amazon is limiting how fast requests can be sent (HTTP 429 on ${call}); waiting ${Math.round(wait / 1000)} s…`);
+    await waitOrCancel(wait);
+  }
   const err = new Error(
     result.error
       ? `${call}: ${result.error}`
@@ -1080,6 +1115,7 @@ async function exportWeekWithRetries(tabId, writerTabId, market, week, range) {
     } catch (err) {
       if (err.fatal || err.message === 'Cancelled') throw err;
       if (err.timedOut) return { ok: false, timedOut: true, target: err.target, error: err.message };
+      if (err.status === 429) return { ok: false, error: err.message };
       error = err;
       if (attempt === WEEK_RETRY_DELAYS_MS.length) break;
       await logRun(`Week ${range} failed (${err.message}); retrying…`);
@@ -1115,22 +1151,23 @@ async function writeInventoryCsv(writerTabId, market, saveAs, url) {
 }
 
 async function exportInventoryWeek(tabId, writerTabId, marketId, week) {
-  const { buildReportRequest, savedFileNameFor, pickWorkflow, workflowState } = globalThis.VcaeInventory;
+  const { buildReportRequest, savedFileNameFor, pickWorkflow, workflowState, pollDelayMs } = globalThis.VcaeInventory;
   const request = buildReportRequest(marketId, week);
   const saveAs = savedFileNameFor(marketId, week);
   const requestedAt = Date.now();
   const { referenceId } = await retailAnalytics(tabId, REQUEST_REPORT_PATH, request);
   const target = { fileName: request.fileName, referenceId, requestedAt };
   let listErrors = 0;
-  while (Date.now() < requestedAt + WORKFLOW_TIMEOUT_MS) {
-    if (cancelRequested) throw new Error('Cancelled');
-    await sleep(WORKFLOW_POLL_MS);
+  for (let polls = 0; Date.now() < requestedAt + WORKFLOW_TIMEOUT_MS; polls++) {
+    await waitOrCancel(pollDelayMs(polls));
     let workflows;
     try {
       ({ workflows } = await retailAnalytics(tabId, LIST_WORKFLOWS_PATH));
       listErrors = 0;
     } catch (err) {
-      if (err.fatal || ++listErrors >= MAX_LIST_ERRORS) throw err;
+      // Requesting the report again would only add load while Amazon throttles.
+      if (err.status === 429) continue;
+      if (err.fatal || err.message === 'Cancelled' || ++listErrors >= MAX_LIST_ERRORS) throw err;
       continue;
     }
     const workflow = pickWorkflow(workflows, target);
@@ -1170,6 +1207,7 @@ async function saveFinishedSkippedWeeks(tabId, writerTabId, marketId, skipped) {
 
 async function startInventoryRun(tabId, { writerTabId, folderName, market, weeks }) {
   cancelRequested = false;
+  callGapMs = MIN_CALL_GAP_MS;
   const { MARKETS } = globalThis.VcaeInventory;
   const folder = `${folderName}/${market}`;
   await chrome.storage.session.set({
