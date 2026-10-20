@@ -20,6 +20,7 @@ const state = {
   selected: new Set(),
   pageNumber: null,
   running: false,
+  runView: null,
   onVendorCentral: false,
   onDashboard: false,
   scanned: false,
@@ -98,7 +99,13 @@ function updateDownloadButton(running = false) {
   const from = startPage() || state.pageNumber;
   $('start-page-row').hidden = !allPages;
   const scope = !allPages ? `${n} selected` : from > 1 ? `pages ${from}–last` : 'all pages';
-  btn.textContent = running ? 'Download in progress…' : zip ? `Download ${scope} as ZIP` : `Download ${scope}`;
+  btn.textContent = running
+    ? state.runView === 'inventory'
+      ? 'Inventory export in progress…'
+      : 'Download in progress…'
+    : zip
+      ? `Download ${scope} as ZIP`
+      : `Download ${scope}`;
   $('count-label').textContent = `${state.items.length} found · ${n} selected`;
   $('select-all').checked = n > 0 && n === state.items.length;
   $('select-all').indeterminate = n > 0 && n < state.items.length;
@@ -262,7 +269,9 @@ function updateInventory() {
   $('inv-export').hidden = !state.onDashboard;
   $('inv-export').disabled = state.running || weeks.length === 0;
   $('inv-export').textContent = state.running
-    ? 'Export in progress…'
+    ? state.runView === 'agreements'
+      ? 'Agreement download in progress…'
+      : 'Export in progress…'
     : `Export ${weeks.length} weekly CSV${weeks.length === 1 ? '' : 's'}`;
 }
 
@@ -295,13 +304,17 @@ async function exportInventory() {
 function renderRun(run) {
   const panel = $('progress');
   state.running = Boolean(run && (run.status === 'running' || run.status === 'zipping'));
+  state.runView = run ? (run.mode === 'inventory' ? 'inventory' : 'agreements') : null;
   updateInventory();
   if (!run) {
     panel.hidden = true;
+    $('progress-error').hidden = true;
     updateDownloadButton(false);
     return;
   }
   panel.hidden = false;
+  panel.classList.toggle('view-inventory', state.runView === 'inventory');
+  panel.classList.toggle('view-agreements', state.runView === 'agreements');
   const running = state.running;
   const zip = run.mode === 'zip';
   const inventory = run.mode === 'inventory';
@@ -345,7 +358,9 @@ function renderRun(run) {
     }),
   );
   log.scrollTop = log.scrollHeight;
-  if (run.status === 'error' && run.error) showError(run.error);
+  const runError = run.status === 'error' ? run.error || '' : '';
+  $('progress-error').textContent = runError;
+  $('progress-error').hidden = !runError;
   updateDownloadButton(running);
 }
 
