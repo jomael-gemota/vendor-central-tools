@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 
 await import('../src/lib/zip.js');
 const { createZip, crc32 } = globalThis.VcaeZip;
@@ -36,6 +37,24 @@ test('creates an archive with a folder of files and the right directory record',
   const secondName = new TextEncoder().encode(files[1].name);
   const secondHeader = 30 + new TextEncoder().encode(files[0].name).length + files[0].data.length;
   assert.deepEqual(zip.subarray(secondHeader + 30, secondHeader + 30 + secondName.length), secondName);
+});
+
+test('writes deflated entries with method 8 and both sizes', () => {
+  const data = new TextEncoder().encode('<row>'.repeat(5000));
+  const deflated = new Uint8Array(deflateRawSync(data));
+  const zip = createZip([{ name: 'xl/worksheets/sheet1.xml', data, deflated }]);
+  const view = new DataView(zip.buffer);
+  assert.equal(view.getUint16(8, true), 8);
+  assert.equal(view.getUint32(14, true), crc32(data));
+  assert.equal(view.getUint32(18, true), deflated.length);
+  assert.equal(view.getUint32(22, true), data.length);
+  const nameLength = view.getUint16(26, true);
+  const body = zip.subarray(30 + nameLength, 30 + nameLength + deflated.length);
+  assert.deepEqual(inflateRawSync(body), Buffer.from(data));
+  const central = 30 + nameLength + deflated.length;
+  assert.equal(view.getUint16(central + 10, true), 8);
+  assert.equal(view.getUint32(central + 20, true), deflated.length);
+  assert.equal(view.getUint32(central + 24, true), data.length);
 });
 
 test('archive is readable by unzip with intact contents', { skip: !hasUnzip && 'unzip CLI not installed' }, () => {
