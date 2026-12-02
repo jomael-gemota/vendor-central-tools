@@ -668,7 +668,7 @@ async function ensureOffscreen() {
   await chrome.offscreen.createDocument({
     url: OFFSCREEN_URL,
     reasons: ['BLOBS'],
-    justification: 'Bundle downloaded agreement PDFs into a ZIP file, and build Excel (.xlsx) report files.',
+    justification: 'Bundle downloaded agreement PDFs and report files into ZIP files, and build Excel (.xlsx) report files.',
   });
 }
 
@@ -1393,6 +1393,34 @@ async function vcPageRequest(req) {
       }
       return { ok: true, status: res.status, data: { fields, action: form.getAttribute('action') || req.url } };
     }
+    if (req.parse === 'binary') {
+      const res = await fetch(req.url, { credentials: 'include', method: req.method || 'GET', headers: req.headers || {} });
+      const contentType = res.headers.get('content-type') || '';
+      const disposition = res.headers.get('content-disposition') || '';
+      const retryAfter = res.headers.get('retry-after') || '';
+      // A web page or a JSON error where a file was expected usually means signed out or no such file.
+      const notFile = /application\/json/i.test(contentType) || (!req.allowHtml && /text\/html/i.test(contentType));
+      if (!res.ok || notFile) {
+        const text = await res.text().catch(() => '');
+        let detail = '';
+        try {
+          const json = JSON.parse(text);
+          detail = json.message || json.errorMessage || (json.failureModel && JSON.stringify(json.failureModel)) || '';
+        } catch {
+          detail = pageError(htmlDoc(text)) || text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        }
+        if (res.ok) detail = `Got ${/json/i.test(contentType) ? 'a message' : 'a web page'} instead of a file${detail ? `: ${detail}` : ' (signed out?)'}`;
+        return { ok: false, status: res.ok ? 200 : res.status, retryAfter, detail: String(detail).slice(0, 300) };
+      }
+      const blob = await res.blob();
+      const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+      return { ok: true, status: res.status, data: { base64, size: blob.size, contentType, disposition } };
+    }
 
     const headers = { accept: req.parse === 'json' ? 'application/json' : 'text/html', ...(req.headers || {}) };
     let body;
@@ -1490,16 +1518,30 @@ function utf8Base64(text) {
 
 // XLSX is a ZIP of XML parts; the offscreen page zips them into a blob URL.
 // Sheet XML goes over in pieces to stay under Chrome's message size limit.
+async function addWorkbookParts(sheets) {
+  for (const part of globalThis.VcaeXlsx.workbookParts(sheets)) {
+    for (let i = 0; i < part.chunks.length; i++) {
+      await zipCall({ type: 'zip-add', name: part.name, base64: utf8Base64(part.chunks[i]), append: i > 0 });
+    }
+  }
+}
+
+// Base64 length per message; a multiple of 4 so every piece decodes on its own.
+const ZIP_CHUNK_CHARS = 4 * 1024 * 1024;
+
+async function addZipFile(name, base64, store) {
+  let i = 0;
+  do {
+    await zipCall({ type: 'zip-add', name, base64: base64.slice(i, i + ZIP_CHUNK_CHARS), append: i > 0, store });
+    i += ZIP_CHUNK_CHARS;
+  } while (i < base64.length);
+}
+
 async function saveWorkbook(sheets, fileName) {
-  const parts = globalThis.VcaeXlsx.workbookParts(sheets);
   await ensureOffscreen();
   try {
     await zipCall({ type: 'zip-reset' });
-    for (const part of parts) {
-      for (let i = 0; i < part.chunks.length; i++) {
-        await zipCall({ type: 'zip-add', name: part.name, base64: utf8Base64(part.chunks[i]), append: i > 0 });
-      }
-    }
+    await addWorkbookParts(sheets);
     const built = await zipCall({ type: 'zip-build', mimeType: XLSX_MIME, compress: true });
     const outcome = await downloadUrl(built.url, fileName);
     if (!outcome.ok) throw new Error(`Saving the Excel file failed: ${outcome.error}`);
@@ -1579,6 +1621,8 @@ const REPORT_COLLECTORS = {
     for (const piece of pieces) {
       // The form carries a fresh security token, so read it again for each search.
       const form = await ctx.request({ op: 'form-fields', ...REMITTANCE_FORM }, 'Opening the Remittance search form');
+      const market = form.fields.find(([name]) => name === 'marketplaceIds');
+      if (market && market[1]) ctx.shared.marketplaceId = market[1];
       const records = await ctx.request(remittanceRequest(form, piece), `Remittance ${range(piece)}`);
       ctx.add(records);
       await ctx.step(`${range(piece)}: ${records.length} payment(s)`);
@@ -1589,6 +1633,7 @@ const REPORT_COLLECTORS = {
     const { disputesRequest, DISPUTES_TOKEN } = globalThis.VcaeReports;
     const piece = { start: ctx.start, end: ctx.end };
     const token = await ctx.request({ op: 'meta-token', ...DISPUTES_TOKEN }, 'Reading the Disputes security token');
+    ctx.shared.token = token;
     ctx.plan(1);
     for (let page = 1; page <= MAX_REPORT_PAGES; page++) {
       const data = await ctx.request(disputesRequest(piece, page, token), `Disputes page ${page}`);
@@ -1639,11 +1684,148 @@ const REPORT_COLLECTORS = {
   },
 };
 
-async function startReportRun(tabId, { report, start, end, issueType }) {
+// One row's file(s), added to the ZIP through `io` (see exportItems).
+const ITEM_FETCHERS = {
+  async 'coop-deductions'(row, io) {
+    await io.file(globalThis.VcaeReports.coopItemRequest(row, io.origin), '.csv');
+  },
+  async 'coop-audit'(row, io) {
+    const R = globalThis.VcaeReports;
+    const list = await io.request(R.auditReportsRequest(row));
+    const names = (list && list.backupReports) || [];
+    if (!names.length) io.skip('Vendor Central lists no backup report for this posting');
+    for (const name of names) await io.file(R.auditReportRequest(row, name), '.xlsx', name);
+  },
+  async invoices(row, io) {
+    await io.file(globalThis.VcaeReports.invoiceItemRequest(row), '.pdf');
+  },
+  async remittance(row, io) {
+    await io.file(globalThis.VcaeReports.remittanceItemRequest(row, io.shared.marketplaceId || 'ATVPDKIKX0DER'), '.xlsx');
+  },
+  async disputes(row, io) {
+    const R = globalThis.VcaeReports;
+    const group = await io.vendorGroup(row.orgId || 'US');
+    const detail = await io.request(R.disputeDetailRequest(row, group, io.shared.token));
+    await io.text(R.itemPath('disputes', row, '.csv'), R.disputeCsv((detail && detail.dispute) || detail));
+    const docs = await io.request(R.disputeDocumentsRequest(row, group, io.shared.token));
+    for (const doc of (docs && docs.documents) || []) {
+      await io.file(R.disputeAttachmentRequest(row, doc, group), '', doc.fileName);
+    }
+  },
+};
+
+// Stop the item phase when this many rows in a row fail (signed out, page changed…).
+const ITEM_FAIL_STREAK = 10;
+
+// Fetches each row's file(s) into the open offscreen ZIP. Throws only 'Cancelled'
+// (files added so far stay in the ZIP); returns { files, ok, failed, failures, stopped }.
+async function exportItems(tabId, report, rows, ctx) {
+  const R = globalThis.VcaeReports;
+  const used = new Set();
+  const failures = [];
+  const result = { files: 0, ok: 0, failed: 0, failures, stopped: '' };
+  let vendorContext = null;
+  let streak = 0;
+
+  const unique = (path) => {
+    let name = path;
+    for (let n = 2; used.has(name.toLowerCase()); n++) name = path.replace(/(\.[^./]+)?$/, ` (${n})$1`);
+    used.add(name.toLowerCase());
+    return name;
+  };
+  const progress = () =>
+    setRun({ done: result.ok, failed: result.failed, total: rows.length, files: result.files, rows: rows.length });
+
+  await setRun({ status: 'running', phase: 'items', done: 0, failed: 0, total: rows.length, files: 0 });
+  await logRun(`Exporting each row's file (${rows.length} row(s))…`);
+
+  for (const row of rows) {
+    const label = R.itemLabel(report, row);
+    let rowFailed = false;
+    const fail = (error, path = '') => {
+      failures.push({ label, path, error });
+      rowFailed = true;
+    };
+    const io = {
+      origin: ctx.origin,
+      shared: ctx.shared,
+      // One extra try per request; a stale disputes token is read again first.
+      async request(req) {
+        try {
+          return await pageRequest(tabId, req, label);
+        } catch (err) {
+          if (err.message === 'Cancelled' || /tab was closed/.test(err.message)) throw err;
+          let retry = req;
+          if (req.headers && req.headers['anti-csrftoken-a2z'] && /HTTP (401|403)/.test(err.message)) {
+            ctx.shared.token = await pageRequest(tabId, { op: 'meta-token', ...R.DISPUTES_TOKEN }, 'Reading the Disputes security token');
+            retry = { ...req, headers: { ...req.headers, 'anti-csrftoken-a2z': ctx.shared.token } };
+          }
+          await waitOrCancel(2000);
+          return pageRequest(tabId, retry, label);
+        }
+      },
+      async vendorGroup(marketplace) {
+        if (!vendorContext) vendorContext = await io.request(R.DISPUTE_CONTEXT_REQUEST);
+        const group = R.vendorGroupFor(vendorContext, marketplace);
+        if (group === null || group === undefined) throw new Error(`No vendor group for marketplace ${marketplace}`);
+        return group;
+      },
+      async file(req, fallbackExt, name) {
+        try {
+          const got = await io.request(req);
+          if (!got.size) throw new Error('Vendor Central sent an empty file');
+          const ext = R.extFor(got.contentType, got.disposition, fallbackExt);
+          await addZipFile(unique(R.itemPath(report, row, ext, name)), got.base64, R.isCompressed(ext));
+          result.files++;
+        } catch (err) {
+          if (err.message === 'Cancelled' || /tab was closed/.test(err.message)) throw err;
+          fail(err.message, name || '');
+        }
+      },
+      async text(path, text) {
+        await addZipFile(unique(path), utf8Base64(text), false);
+        result.files++;
+      },
+      skip(reason) {
+        failures.push({ label, path: '', error: reason });
+      },
+    };
+
+    try {
+      await ITEM_FETCHERS[report](row, io);
+    } catch (err) {
+      if (err.message === 'Cancelled' || /tab was closed/.test(err.message)) throw err;
+      fail(err.message);
+    }
+    if (rowFailed) {
+      result.failed++;
+      streak++;
+      await logRun(`${label}: ${failures[failures.length - 1].error}`, 'error');
+    } else {
+      result.ok++;
+      streak = 0;
+    }
+    const n = result.ok + result.failed;
+    await progress();
+    if (n % 25 === 0) await logRun(`${n} / ${rows.length} rows, ${result.files} file(s)…`);
+    if (streak >= ITEM_FAIL_STREAK) {
+      result.stopped = `${ITEM_FAIL_STREAK} rows in a row failed, so the rest were skipped. Check that you're still signed in, then export again.`;
+      await logRun(result.stopped, 'error');
+      break;
+    }
+  }
+  return result;
+}
+
+async function startReportRun(tabId, { report, start, end, issueType, withItems }) {
   cancelRequested = false;
   const R = globalThis.VcaeReports;
   const def = R.REPORTS[report];
-  const fileName = R.fileNameFor(report, start, end, issueType);
+  const items = Boolean(withItems) && R.hasItemFiles(report);
+  const listName = R.fileNameFor(report, start, end, issueType);
+  const fileName = items ? R.fileNameFor(report, start, end, issueType, 'zip') : listName;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const origin = tab && tab.url ? new URL(tab.url).origin : 'https://vendorcentral.amazon.com';
   await chrome.storage.session.set({
     run: {
       status: 'running',
@@ -1671,6 +1853,8 @@ async function startReportRun(tabId, { report, start, end, issueType }) {
     start,
     end,
     issueType,
+    origin,
+    shared: {},
     request: (req, what) => pageRequest(tabId, req, what),
     // Returns how many of `list` were new.
     add(list) {
@@ -1711,13 +1895,56 @@ async function startReportRun(tabId, { report, start, end, issueType }) {
 
   const all = [...rows.values(), ...unkeyed];
   if (all.length || outcome.status === 'finished') {
-    if (outcome.status !== 'finished') notes.push('The export was stopped early, so this file is incomplete.');
+    const listDone = outcome.status === 'finished';
+    if (!listDone) notes.push('The export was stopped early, so this file is incomplete.');
+    if (items && all.length) {
+      notes.push(listDone ? "Each row's own file is in the items folder of the ZIP." : 'Row files were not exported because the list is incomplete.');
+    }
     try {
       await setRun({ status: 'zipping', rows: all.length });
-      await logRun(`Writing ${all.length} row(s) to ${fileName}…`);
+      await logRun(`Writing ${all.length} row(s) to ${listName}…`);
       const sheet = R.buildSheet(report, all);
       const about = R.aboutSheet(report, { start, end, issueType, rowCount: all.length, exportedAt: Date.now(), notes });
-      await saveWorkbook([sheet, about], fileName);
+      if (!items) {
+        await saveWorkbook([sheet, about], fileName);
+      } else {
+        await ensureOffscreen();
+        try {
+          await zipCall({ type: 'zip-reset' });
+          await addWorkbookParts([sheet, about]);
+          await zipCall({ type: 'zip-pack', name: listName, compress: true });
+          if (listDone && all.length) {
+            let got = null;
+            try {
+              got = await exportItems(tabId, report, all, ctx);
+            } catch (err) {
+              if (err.message !== 'Cancelled') throw err;
+              outcome = { status: 'cancelled' };
+              await logRun('Stopped by you; saving what was exported so far.', 'error');
+            }
+            const failures = got ? got.failures : [];
+            if (failures.length) {
+              await addZipFile('items/_not exported.csv', utf8Base64(R.failuresCsv(failures)), false);
+            }
+            if (got) {
+              await logRun(
+                `Row files: ${got.files} file(s) for ${got.ok} row(s)${got.failed ? `; ${got.failed} row(s) had problems (see items/_not exported.csv)` : ''}.`,
+                got.failed ? 'error' : 'info',
+              );
+              if (got.stopped) outcome = { status: 'error', error: got.stopped };
+            }
+            await setRun({ status: 'zipping', phase: '' });
+          }
+          await logRun(`Writing ${fileName}…`);
+          const built = await zipCall({ type: 'zip-build', compress: true });
+          await setRun({ zipBytes: built.size });
+          const saved = await downloadUrl(built.url, fileName);
+          if (!saved.ok) throw new Error(`Saving the ZIP failed: ${saved.error}`);
+        } finally {
+          await zipCall({ type: 'zip-release' }).catch(() => {});
+          await closeOffscreen();
+        }
+      }
       await setRun({ zipFile: fileName });
       await logRun(`Saved ${fileName} to your Downloads folder.`);
     } catch (err) {
@@ -1776,7 +2003,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!tab || !/^https:\/\/vendorcentral\.amazon\./i.test(tab.url || '')) {
           return { ok: false, error: 'Switch to a Vendor Central tab where you are signed in, then export again.' };
         }
-        const options = { report: msg.report, start: msg.start, end: msg.end, issueType: msg.issueType || 'ALL' };
+        const options = {
+          report: msg.report,
+          start: msg.start,
+          end: msg.end,
+          issueType: msg.issueType || 'ALL',
+          withItems: msg.withItems !== false,
+        };
         keepAliveWhile(() => startReportRun(msg.tabId, options));
         return { ok: true };
       }
