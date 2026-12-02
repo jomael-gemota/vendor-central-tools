@@ -11,7 +11,7 @@
         <span class="logo" aria-hidden="true">VC</span>
         <div>
           <h1>Vendor Central Tools</h1>
-          <p class="subtitle">Agreement PDFs · Inventory CSVs</p>
+          <p class="subtitle">Agreement PDFs · Inventory CSVs · Excel reports</p>
         </div>
       </div>
     </header>
@@ -19,6 +19,7 @@
     <nav class="tabs" role="tablist" aria-label="Function">
       <button id="tab-agreements" class="tab" type="button" role="tab" data-view="agreements">Agreement PDFs</button>
       <button id="tab-inventory" class="tab" type="button" role="tab" data-view="inventory">Inventory CSVs</button>
+      <button id="tab-reports" class="tab" type="button" role="tab" data-view="reports">Excel reports</button>
     </nav>
 
     <div id="site-warning" class="notice warn view-agreements" hidden>
@@ -59,6 +60,38 @@
       </div>
       <button id="inv-open-dashboard" class="btn primary" type="button" hidden>Open the Inventory dashboard</button>
       <button id="inv-export" class="btn primary" type="button" disabled>Export weekly CSVs</button>
+    </section>
+
+    <section id="reports" class="card view-reports">
+      <strong class="card-title">Payments and chargebacks to Excel</strong>
+      <p class="hint">
+        Pick a page and a date range. The extension reads every row in that range straight from
+        Vendor Central (no clicking through pages) and saves one Excel file to your Downloads
+        folder. It works from any Vendor Central tab where you're signed in.
+      </p>
+      <label class="field">
+        <span>Page</span>
+        <select id="rep-page"></select>
+      </label>
+      <label class="field" id="rep-issue-row" hidden>
+        <span>Issue type</span>
+        <select id="rep-issue"></select>
+      </label>
+      <div class="field-row">
+        <label class="field">
+          <span>From</span>
+          <input id="rep-start" type="date" />
+        </label>
+        <label class="field">
+          <span>To</span>
+          <input id="rep-end" type="date" />
+        </label>
+      </div>
+      <p id="rep-summary" class="muted"></p>
+      <div id="rep-not-vc" class="notice warn inline" hidden>
+        Switch to a Vendor Central tab where you're signed in, then click the extension icon again.
+      </div>
+      <button id="rep-export" class="btn primary" type="button" disabled>Export to Excel</button>
     </section>
 
     <section id="agreements" class="card view-agreements">
@@ -153,6 +186,7 @@
     </footer>
 
     <script src="../lib/inventory-report.js"></script>
+    <script src="../lib/payment-reports.js"></script>
     <script src="../lib/folder-store.js"></script>
     <script src="popup.js" type="module"></script>
   </body>
