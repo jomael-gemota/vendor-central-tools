@@ -150,7 +150,8 @@ A third function exports one Excel file (`.xlsx`) per page and date range:
 2. Click the extension icon and open **Excel reports**. On one of the pages above, that page
    is already picked; otherwise choose it under **Page**. For Chargebacks you can also pick
    one issue type, or leave **All issue types**.
-3. Set **From** and **To** (the default is the last 90 days) and click **Export to Excel**.
+3. Set **From** and **To** (the default is the last 90 days) and click **Export to Excel**
+   (**Export to ZIP** when each item is exported too; see below).
 
 The extension reads every row with the same requests the pages themselves make (no clicking
 through table pages), splitting long ranges into the pieces Vendor Central accepts. It waits
@@ -161,6 +162,33 @@ first, plus an **About** sheet with the page, range and row count. Dates are in 
 Central shows them. Chargebacks get an extra `Attr: …` column for every issue-type-specific
 detail. If a run fails partway through, what was read so far is still saved, and the About
 sheet says the file is incomplete.
+
+### Each item's own file
+
+On every page except Chargebacks, **Also export each item** (on by default) also downloads
+each row's own file, the same one its row action gives you on Vendor Central. Everything goes
+into one ZIP per export, for example `VendorCentral Disputes 2026-12-01 to 2026-12-02.zip`:
+
+```
+VendorCentral Disputes 2026-12-01 to 2026-12-02.xlsx   the list, as above
+items/Dispute DSPT10036738911.csv                      one file per row
+items/Dispute DSPT10036738911 attachments/<file>        the dispute's attachments
+items/_not exported.csv                                only if some items failed
+```
+
+| Page | Each item's file |
+| --- | --- |
+| CoOp Deductions | `CoOp <invoice>.csv` (the invoice's CSV download) |
+| Audit Postings/Deductions | `Audit <invoice> <report>.xlsx`, one per backup report |
+| All Invoices | `Invoice <invoice>.pdf` (the printable invoice; PDF is the only format) |
+| Remittance payments | `Remittance <number> (<payment ID>).xlsx` |
+| Manage Disputes | `Dispute <ID>.csv` (summary and line items) plus its attachments |
+
+Items are fetched one at a time with the same pacing as the list, so large ranges take a while.
+An item that keeps failing is listed in `items/_not exported.csv` with the error, and the run
+moves on; after 10 failures in a row it stops fetching items and saves what it has. Cancelling
+during the item phase still saves a ZIP with the items fetched so far. Untick the box (or pick
+Chargebacks) to get just the `.xlsx`, as before.
 
 ## How it works
 
