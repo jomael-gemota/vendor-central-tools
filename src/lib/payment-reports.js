@@ -491,9 +491,268 @@
     };
   }
 
-  function fileNameFor(reportId, start, end, issueType) {
+  function fileNameFor(reportId, start, end, issueType, ext = 'xlsx') {
     const type = reportId === 'chargebacks' && issueType && issueType !== 'ALL' ? ` ${ISSUE_TYPES[issueType] || issueType}` : '';
-    return `VendorCentral ${REPORTS[reportId].label}${type} ${start} to ${end}.xlsx`;
+    return `VendorCentral ${REPORTS[reportId].label}${type} ${start} to ${end}.${ext}`;
+  }
+
+  // ---- Per-row files ("Also export each item") ----
+
+  const ITEM_PAGES = new Set(['coop-deductions', 'coop-audit', 'invoices', 'remittance', 'disputes']);
+  const hasItemFiles = (reportId) => ITEM_PAGES.has(reportId);
+
+  // Safe as one path segment on Windows, macOS and inside a ZIP.
+  function safeName(text, max = 120) {
+    const clean = String(text ?? '')
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\u0000-\u001f<>:"/\\|?*]+/g, '-')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/[. ]+$/, '');
+    return (clean || 'file').slice(0, max).trim();
+  }
+
+  function splitExt(name) {
+    const m = /^(.*?)(\.[A-Za-z0-9]{1,6})?$/.exec(String(name));
+    return { base: m[1], ext: m[2] || '' };
+  }
+
+  const remittancePaymentId = (row) => String(cell(row, 'header-payment-id').value || row.key || '');
+
+  function coopItemRequest(row, origin) {
+    const query = new URLSearchParams({
+      invoiceNumber: row.INVOICE_NUMBER,
+      agreementNumber: row.AGREEMENT_NUMBER,
+      fileType: 'CSV',
+      currentURL: `${origin}/hz/vendor/members/coop`,
+    });
+    return { url: `/hz/vendor/members/coop/resource/invoice/download?${query}`, parse: 'binary' };
+  }
+
+  function auditReportsRequest(row) {
+    const query = new URLSearchParams({ invoiceNumber: row.invoiceId, vendorId: row.vendorId });
+    return { url: `/hz/vendor/members/coop/resource/audit-claims/backup-reports/list?${query}`, parse: 'json' };
+  }
+
+  function auditReportRequest(row, reportPath) {
+    const query = new URLSearchParams({ reportPath, vendorId: row.vendorId, invoiceNumber: row.invoiceId });
+    return { url: `/hz/vendor/members/coop/resource/audit-claims/backup-report?${query}`, parse: 'binary' };
+  }
+
+  function invoiceItemRequest(row) {
+    const query = new URLSearchParams({
+      invoiceNumber: row.vendorInvoiceNumber,
+      payeeCode: row.payeeCode,
+      marketscopeId: row.marketplaceId || 'US',
+    });
+    return { url: `/invoice-management/api/viewPrintableInvoice?${query}`, parse: 'binary' };
+  }
+
+  function remittanceItemRequest(row, marketplaceId) {
+    const query = new URLSearchParams({ marketplaceId, paymentIds: remittancePaymentId(row) });
+    return { url: `/hz/vendor/members/remittance/resource/download?${query}`, parse: 'binary' };
+  }
+
+  const DISPUTE_CONTEXT_REQUEST = { url: '/disputes/api/getVendorContext', parse: 'json' };
+
+  function vendorGroupFor(context, marketplace) {
+    const groups = (context && context.vendorContextDataMap) || context || {};
+    const byMarket = groups.marketscopeToVendorGroups || {};
+    const list = byMarket[marketplace] || Object.values(byMarket)[0] || [];
+    return list.length ? list[0].vendorGroupId : null;
+  }
+
+  function disputeBody(row, vendorGroupId) {
+    return { disputeId: row.disputeId, marketplace: row.orgId || 'US', vendorGroupId };
+  }
+
+  function disputeDetailRequest(row, vendorGroupId, token) {
+    return {
+      method: 'POST',
+      url: '/disputes/api/getDispute',
+      parse: 'json',
+      headers: { 'anti-csrftoken-a2z': token },
+      json: disputeBody(row, vendorGroupId),
+    };
+  }
+
+  function disputeDocumentsRequest(row, vendorGroupId, token) {
+    return { ...disputeDetailRequest(row, vendorGroupId, token), url: '/disputes/api/getDocuments' };
+  }
+
+  function disputeAttachmentRequest(row, doc, vendorGroupId) {
+    const query = new URLSearchParams({
+      fileKey: doc.fileKey,
+      fileName: doc.fileName,
+      disputeId: row.disputeId,
+      fileSource: doc.fileSource || 'VC',
+      marketplace: row.orgId || 'US',
+      vendorGroupId: String(vendorGroupId),
+    });
+    return { url: `/disputes/api/downloadAttachment?${query}`, parse: 'binary', allowHtml: true };
+  }
+
+  // Path inside the ZIP for a row's file (extra = Audit report name / attachment name).
+  function itemPath(reportId, row, ext, extra) {
+    const name = {
+      'coop-deductions': () => `CoOp ${row.INVOICE_NUMBER}`,
+      'coop-audit': () => `Audit ${row.invoiceId} ${splitExt(extra).base}`,
+      invoices: () => `Invoice ${row.vendorInvoiceNumber}`,
+      remittance: () => `Remittance ${remittanceNumber(row) || 'payment'} (${remittancePaymentId(row)})`,
+      disputes: () => `Dispute ${row.disputeId}`,
+    }[reportId]();
+    if (reportId === 'disputes' && extra) {
+      const { base, ext: own } = splitExt(extra);
+      return `items/${safeName(name)} attachments/${safeName(base)}${own || ext}`;
+    }
+    return `items/${safeName(name)}${ext}`;
+  }
+
+  // What a row is called in logs and in "_not exported.csv".
+  function itemLabel(reportId, row) {
+    return {
+      'coop-deductions': () => `CoOp invoice ${row.INVOICE_NUMBER}`,
+      'coop-audit': () => `Audit posting ${row.invoiceId}`,
+      invoices: () => `Invoice ${row.vendorInvoiceNumber}`,
+      remittance: () => `Payment ${remittanceNumber(row) || remittancePaymentId(row)}`,
+      disputes: () => `Dispute ${row.disputeId}`,
+    }[reportId]();
+  }
+
+  const EXT_BY_TYPE = [
+    [/pdf/i, '.pdf'],
+    [/spreadsheetml|excel/i, '.xlsx'],
+    [/csv/i, '.csv'],
+    [/png/i, '.png'],
+    [/jpe?g/i, '.jpg'],
+    [/zip/i, '.zip'],
+    [/text\/plain/i, '.txt'],
+  ];
+
+  // Extension from Content-Disposition, then Content-Type, else the fallback.
+  function extFor(contentType, disposition, fallback) {
+    const named = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition || '');
+    if (named) {
+      const { ext } = splitExt(decodeURIComponent(named[1]).trim());
+      if (ext) return ext.toLowerCase();
+    }
+    const hit = EXT_BY_TYPE.find(([re]) => re.test(contentType || ''));
+    return hit ? hit[1] : fallback;
+  }
+
+  // Already-compressed formats are stored as-is in the ZIP.
+  const isCompressed = (ext) => /^\.(pdf|xlsx|docx|pptx|zip|png|jpe?g|gif|webp)$/i.test(ext);
+
+  function csvCell(v) {
+    if (v === null || v === undefined) return '';
+    const text = String(v);
+    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  }
+
+  // UTF-8 BOM so Excel reads accents and dashes correctly.
+  function toCsv(lines) {
+    return `\uFEFF${lines.map((line) => line.map(csvCell).join(',')).join('\r\n')}\r\n`;
+  }
+
+  const DISPUTE_TYPE_NAMES = {
+    SI: 'Quantity Variance',
+    PC: 'Price Variance',
+    CC: 'CoOp',
+    VR: 'Vendor Returns',
+    CB: 'Chargebacks',
+    SIRedispute: 'PQV Redispute',
+    GRN: 'Goods Receipt Note',
+  };
+
+  const day = (v) => {
+    const ms = toMs(v);
+    return ms === null ? null : isoDate(ms);
+  };
+  const num = (v) => (v && typeof v === 'object' ? amount(v) : v);
+  const pick = (a, b) => (a !== null && a !== undefined && a !== '' ? a : b);
+
+  // [header, (line, item) => value]; columns empty on every row are dropped.
+  const DISPUTE_LINE_COLUMNS = [
+    ['Invoice ID', (l) => l.invoiceId],
+    ['Invoice Number', (l, i) => pick(i.invoiceNumber, l.invoiceNumber)],
+    ['Return ID', (l) => l.returnId],
+    ['Shipment Request ID', (l) => l.shipmentRequestId],
+    ['Vendor Code', (l) => l.vendorCode],
+    ['Payee Code', (l) => l.payeeCode],
+    ['Invoice Date', (l) => day(l.invoiceDate)],
+    ['Processed Date', (l) => day(l.processedDate)],
+    ['Warehouse', (l) => l.warehouseId],
+    ['Shipped To FC', (l) => l.shippedToFc],
+    ['Appointment ID', (l) => l.appointmentId],
+    ['Appointment Date', (l) => day(l.appointmentDate)],
+    ['Agreement Number', (l) => l.agreementNumber],
+    ['CCOGS Invoice ID', (l) => l.ccogsInvoiceId],
+    ['Payment Term', (l) => l.paymentTerm],
+    ['Payment Type', (l) => l.paymentType],
+    ['PO', (l, i) => i.poId],
+    ['ASIN', (l, i) => i.asin],
+    ['UPC/EAN/SKU/GTIN', (l, i) => i.shippedUpcEanSkuGtin],
+    ['Shipped Date', (l, i) => day(i.shippedDate)],
+    ['Unit Cost', (l, i) => i.unitPrice],
+    ['Invoice Cost', (l, i) => num(i.invoiceCost)],
+    ['Amazon Paid Cost', (l, i) => num(i.amazonPaidCost)],
+    ['Resolution Cost', (l, i) => num(i.disputeResolutionCost)],
+    ['Qty', (l, i) => i.quantity],
+    ['Invoiced Qty', (l, i) => pick(i.invoicedQuantity, l.invoicedQuantity)],
+    ['Invoiced Amount', (l, i) => num(i.invoicedAmount)],
+    ['Received Qty', (l, i) => pick(i.receivedQuantity, l.receivedQuantity)],
+    ['Returned Qty', (l, i) => i.returnedQuantity],
+    ['Shortage Qty', (l, i) => i.shortageQuantity],
+    ['Shortage Amount', (l, i) => num(i.shortageAmount)],
+    ['Gap From Invoiced Qty', (l, i) => i.gapFromInvoicedQuantity],
+    ['Total Amount', (l, i) => num(i.totalAmount)],
+    ['Disputed Qty', (l, i) => pick(i.disputeQuantity, l.disputeQuantity)],
+    ['Disputed Amount', (l, i) => pick(num(i.disputeAmount), num(l.disputeAmount))],
+    ['Approved Qty', (l, i) => pick(i.approvedQuantity, l.approvedQuantity)],
+    ['Approved Amount', (l, i) => pick(num(i.approvedAmount), num(l.approvedAmount))],
+    ['Decision', (l, i) => i.disputeDecision],
+    ['Reason', (l, i) => i.disputeReason],
+    ['Dispute Comment', (l, i) => i.disputeComments],
+  ];
+
+  // Same layout as the Download button on a dispute: a summary block, then line items.
+  function disputeCsv(dispute) {
+    const d = dispute || {};
+    const currency = (d.disputeAmount && d.disputeAmount.currency) || (d.approvedAmount && d.approvedAmount.currency) || '';
+    const lines = [
+      ['Dispute Summary'],
+      ['Dispute ID', d.disputeId],
+      ['Dispute Type', label(DISPUTE_TYPE_NAMES, d.disputeType)],
+      ['Dispute Status', label(DISPUTE_STATUSES, d.disputeStatus)],
+      ['Dispute Sub-status', label(DISPUTE_SUB_STATUSES, d.disputeSubStatus)],
+      ['Dispute Reason Code', d.reasonCode],
+      ['Marketplace', d.orgId],
+      ['Currency', currency],
+      ['Total Dispute Amount', amount(d.disputeAmount)],
+      ['Approved Amount', amount(d.approvedAmount)],
+      ['Created On', day(d.creationDate)],
+      ['Resolved On', day(d.resolutionDate)],
+    ];
+    if (d.isRedispute) lines.push(['Re-dispute Of', join(d.initialDisputeIds)]);
+    lines.push(['Title', d.disputeTitle], ['Justification', d.disputeJustification]);
+
+    const rows = [];
+    for (const line of d.disputeLines || []) {
+      const items = line.disputeLineItems && line.disputeLineItems.length ? line.disputeLineItems : [{}];
+      for (const item of items) rows.push(DISPUTE_LINE_COLUMNS.map(([, get]) => get(line, item || {}) ?? null));
+    }
+    const keep = DISPUTE_LINE_COLUMNS.map((_, c) => rows.some((r) => r[c] !== null && r[c] !== ''));
+    lines.push(
+      [],
+      ['Line Items'],
+      DISPUTE_LINE_COLUMNS.filter((_, c) => keep[c]).map(([h]) => h),
+      ...rows.map((r) => r.filter((_, c) => keep[c])),
+    );
+    return toCsv(lines);
+  }
+
+  function failuresCsv(failures) {
+    return toCsv([['Item', 'File', 'Error'], ...failures.map((f) => [f.label, f.path || '', f.error])]);
   }
 
   // How the popup describes a range before the run.
@@ -534,5 +793,23 @@
     aboutSheet,
     fileNameFor,
     describePlan,
+    hasItemFiles,
+    safeName,
+    coopItemRequest,
+    auditReportsRequest,
+    auditReportRequest,
+    invoiceItemRequest,
+    remittanceItemRequest,
+    DISPUTE_CONTEXT_REQUEST,
+    vendorGroupFor,
+    disputeDetailRequest,
+    disputeDocumentsRequest,
+    disputeAttachmentRequest,
+    itemPath,
+    itemLabel,
+    extFor,
+    isCompressed,
+    disputeCsv,
+    failuresCsv,
   });
 })();

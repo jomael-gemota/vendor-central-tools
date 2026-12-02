@@ -264,6 +264,128 @@ test('file names say what and when', () => {
   assert.equal(R.fileNameFor('chargebacks', '2026-11-01', '2026-11-30', 'ALL'), 'VendorCentral Chargebacks 2026-11-01 to 2026-11-30.xlsx');
 });
 
+test('every page but chargebacks has per-row files, and the ZIP is named like the list', () => {
+  assert.deepEqual(
+    Object.keys(R.REPORTS).filter(R.hasItemFiles),
+    ['coop-deductions', 'coop-audit', 'invoices', 'remittance', 'disputes'],
+  );
+  assert.equal(R.fileNameFor('disputes', '2026-01-01', '2026-01-31', 'ALL', 'zip'), 'VendorCentral Disputes 2026-01-01 to 2026-01-31.zip');
+});
+
+test('per-row requests match what the pages download', () => {
+  const coop = R.coopItemRequest({ INVOICE_NUMBER: '2700-1513118210', AGREEMENT_NUMBER: 109341075 }, 'https://vendorcentral.amazon.com');
+  assert.equal(coop.parse, 'binary');
+  assert.equal(
+    coop.url,
+    '/hz/vendor/members/coop/resource/invoice/download?invoiceNumber=2700-1513118210&agreementNumber=109341075&fileType=CSV&currentURL=https%3A%2F%2Fvendorcentral.amazon.com%2Fhz%2Fvendor%2Fmembers%2Fcoop',
+  );
+
+  const audit = { invoiceId: 'A1', vendorId: '489745' };
+  assert.equal(R.auditReportsRequest(audit).url, '/hz/vendor/members/coop/resource/audit-claims/backup-reports/list?invoiceNumber=A1&vendorId=489745');
+  assert.equal(R.auditReportsRequest(audit).parse, 'json');
+  assert.equal(
+    R.auditReportRequest(audit, 'X 1.xlsx').url,
+    '/hz/vendor/members/coop/resource/audit-claims/backup-report?reportPath=X+1.xlsx&vendorId=489745&invoiceNumber=A1',
+  );
+
+  assert.equal(
+    R.invoiceItemRequest({ vendorInvoiceNumber: '6GOHTG2HSPSOVER1', payeeCode: 'LENK9', marketplaceId: 'US' }).url,
+    '/invoice-management/api/viewPrintableInvoice?invoiceNumber=6GOHTG2HSPSOVER1&payeeCode=LENK9&marketscopeId=US',
+  );
+
+  const payment = { key: '422045456', cells: { 'header-payment-id': { value: '422045456' } } };
+  assert.equal(
+    R.remittanceItemRequest(payment, 'ATVPDKIKX0DER').url,
+    '/hz/vendor/members/remittance/resource/download?marketplaceId=ATVPDKIKX0DER&paymentIds=422045456',
+  );
+
+  const dispute = { disputeId: 'DSPT10036738911', orgId: 'US' };
+  const detail = R.disputeDetailRequest(dispute, 360720, 'tok');
+  assert.equal(detail.method, 'POST');
+  assert.equal(detail.url, '/disputes/api/getDispute');
+  assert.equal(detail.headers['anti-csrftoken-a2z'], 'tok');
+  assert.deepEqual(detail.json, { disputeId: 'DSPT10036738911', marketplace: 'US', vendorGroupId: 360720 });
+  assert.equal(R.disputeDocumentsRequest(dispute, 360720, 'tok').url, '/disputes/api/getDocuments');
+  assert.equal(
+    R.disputeAttachmentRequest(dispute, { fileKey: 'k-1', fileName: 'shipment 1.png', fileSource: 'VC' }, 360720).url,
+    '/disputes/api/downloadAttachment?fileKey=k-1&fileName=shipment+1.png&disputeId=DSPT10036738911&fileSource=VC&marketplace=US&vendorGroupId=360720',
+  );
+});
+
+test('the vendor group comes from the disputes vendor context', () => {
+  const context = { vendorContextDataMap: { marketscopeToVendorGroups: { US: [{ vendorGroupId: 360720 }], CA: [{ vendorGroupId: 9 }] } } };
+  assert.equal(R.vendorGroupFor(context, 'US'), 360720);
+  assert.equal(R.vendorGroupFor(context, 'CA'), 9);
+  assert.equal(R.vendorGroupFor({ vendorContextDataMap: {} }, 'US'), null);
+});
+
+test('row files get safe, readable paths', () => {
+  assert.equal(R.itemPath('invoices', { vendorInvoiceNumber: 'A/B:1' }, '.pdf'), 'items/Invoice A-B-1.pdf');
+  assert.equal(R.itemPath('coop-audit', { invoiceId: 'A1' }, '.xlsx', 'Backup_1.xlsx'), 'items/Audit A1 Backup_1.xlsx');
+  const payment = { cells: { 'header-payment-id': { value: '422045456' }, 'header-payment-number': { value: { linkText: { string: '373376253' } } } } };
+  assert.equal(R.itemPath('remittance', payment, '.xlsx'), 'items/Remittance 373376253 (422045456).xlsx');
+  const dispute = { disputeId: 'DSPT1' };
+  assert.equal(R.itemPath('disputes', dispute, '.csv'), 'items/Dispute DSPT1.csv');
+  assert.equal(R.itemPath('disputes', dispute, '', 'shipment-1.png'), 'items/Dispute DSPT1 attachments/shipment-1.png');
+  assert.equal(R.safeName('  a?b*.  '), 'a-b-');
+  assert.equal(R.safeName(''), 'file');
+});
+
+test('file type comes from the download headers', () => {
+  assert.equal(R.extFor('application/octet-stream', 'attachment; filename="Remit 1.XLSX"', '.bin'), '.xlsx');
+  assert.equal(R.extFor('application/pdf', '', '.bin'), '.pdf');
+  assert.equal(R.extFor('text/csv; charset=UTF-8', '', '.bin'), '.csv');
+  assert.equal(R.extFor('', '', '.xlsx'), '.xlsx');
+  assert.ok(R.isCompressed('.pdf') && R.isCompressed('.PNG') && !R.isCompressed('.csv'));
+});
+
+test('a dispute CSV has the summary, then line items without empty columns', () => {
+  const csv = R.disputeCsv({
+    disputeId: 'DSPT10036738911',
+    orgId: 'US',
+    disputeType: 'VR',
+    reasonCode: 'SHORT2',
+    creationDate: 1796145257000,
+    disputeStatus: 'PAA',
+    disputeSubStatus: 'RESRC',
+    disputeAmount: { amount: 5289.65, currency: 'USD' },
+    approvedAmount: null,
+    disputeTitle: 'Dispute against vendor returns – return IDs - 1,2',
+    disputeJustification: 'Greetings,\r\n"never received"',
+    disputeLines: [
+      {
+        invoiceId: '365967596970551',
+        vendorCode: 'LENK9',
+        returnId: '365967596970551',
+        shipmentRequestId: 'VRET7702341574531',
+        warehouseId: 'TUS1',
+        processedDate: 1788307200000,
+        disputeQuantity: 1,
+        disputeAmount: { amount: 179.97, currency: 'USD' },
+        disputeLineItems: [{ disputeQuantity: 1, disputeAmount: { amount: 179.97, currency: 'USD' }, asin: null }],
+      },
+      { invoiceId: 'X', disputeQuantity: 2, disputeAmount: { amount: 5, currency: 'USD' }, disputeLineItems: [] },
+    ],
+  });
+  assert.ok(csv.startsWith('\uFEFFDispute Summary\r\n'));
+  const lines = csv.slice(1).split('\r\n');
+  assert.ok(lines.includes('Dispute Type,Vendor Returns'));
+  assert.ok(lines.includes('Dispute Status,Pending Amazon action'));
+  assert.ok(lines.includes('Created On,2026-12-01'));
+  assert.ok(lines.includes('Total Dispute Amount,5289.65'));
+  assert.ok(csv.includes('Title,"Dispute against vendor returns – return IDs - 1,2"'));
+  assert.ok(csv.includes('Justification,"Greetings,\r\n""never received"""'));
+  const at = lines.indexOf('Line Items');
+  assert.equal(lines[at + 1], 'Invoice ID,Return ID,Shipment Request ID,Vendor Code,Processed Date,Warehouse,Disputed Qty,Disputed Amount');
+  assert.equal(lines[at + 2], '365967596970551,365967596970551,VRET7702341574531,LENK9,2026-09-02,TUS1,1,179.97');
+  assert.equal(lines[at + 3], 'X,,,,,,2,5');
+});
+
+test('the not-exported list names the row and the reason', () => {
+  const csv = R.failuresCsv([{ label: 'Invoice 1', path: '', error: 'HTTP 404 (Not found, sorry)' }]);
+  assert.equal(csv, '\uFEFFItem,File,Error\r\nInvoice 1,,"HTTP 404 (Not found, sorry)"\r\n');
+});
+
 test('the plan mentions when a range takes several searches', () => {
   assert.match(R.describePlan('remittance', '2026-01-01', '2026-12-31').text, /90 days per search, so it runs 5 searches/);
   assert.doesNotMatch(R.describePlan('invoices', '2026-01-01', '2026-12-31').text, /searches/);
