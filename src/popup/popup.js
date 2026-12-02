@@ -306,6 +306,7 @@ async function loadReports(pageReport) {
   $('rep-issue').value = ISSUE_TYPES[stored.issueType] ? stored.issueType : 'ALL';
   $('rep-start').value = stored.start || isoToday(-89);
   $('rep-end').value = stored.end || isoToday();
+  $('rep-items').checked = stored.withItems !== false;
   updateReports();
 }
 
@@ -315,17 +316,23 @@ function readReports() {
     issueType: $('rep-issue').value,
     start: $('rep-start').value,
     end: $('rep-end').value,
+    withItems: $('rep-items').checked,
   };
 }
 
 function updateReports() {
-  const { report, start, end } = readReports();
-  const plan = globalThis.VcaeReports.describePlan(report, start, end);
+  const { report, start, end, withItems } = readReports();
+  const { describePlan, hasItemFiles } = globalThis.VcaeReports;
+  const plan = describePlan(report, start, end);
+  const items = withItems && hasItemFiles(report);
   $('rep-issue-row').hidden = report !== 'chargebacks';
-  $('rep-summary').textContent = plan.text;
+  $('rep-items-row').hidden = !hasItemFiles(report);
+  $('rep-summary').textContent = items
+    ? `${plan.text} Each item is fetched one by one, so large ranges can take a while.`
+    : plan.text;
   $('rep-not-vc').hidden = state.onVendorCentral;
   $('rep-export').disabled = state.running || !plan.ok || !state.onVendorCentral;
-  $('rep-export').textContent = state.running ? busyLabel() : 'Export to Excel';
+  $('rep-export').textContent = state.running ? busyLabel() : items ? 'Export to ZIP' : 'Export to Excel';
 }
 
 async function saveReports() {
@@ -386,13 +393,17 @@ function renderRun(run) {
   const zip = run.mode === 'zip';
   const inventory = run.mode === 'inventory';
   const report = run.mode === 'report';
+  const items = report && run.phase === 'items';
+  const reportZip = report && /\.zip$/i.test(run.folder || '');
   const titles = {
     running: inventory
       ? `Exporting week ${run.current || '…'}`
-      : report
-        ? `Reading ${run.reportLabel || 'report'}…`
-        : `${zip ? 'Collecting PDFs' : 'Downloading'}… (page ${run.page || 1})`,
-    zipping: report ? 'Writing the Excel file…' : 'Creating ZIP…',
+      : items
+        ? `Exporting each ${run.reportLabel || 'report'} item…`
+        : report
+          ? `Reading ${run.reportLabel || 'report'}…`
+          : `${zip ? 'Collecting PDFs' : 'Downloading'}… (page ${run.page || 1})`,
+    zipping: report && !reportZip ? 'Writing the Excel file…' : 'Creating ZIP…',
     finished: run.failed ? 'Finished with some failures' : 'All done',
     cancelled: run.zipFile ? `Cancelled (partial ${report ? 'file' : 'ZIP'} saved)` : 'Cancelled',
     error: 'Stopped with an error',
@@ -400,8 +411,10 @@ function renderRun(run) {
   $('progress-title').textContent = titles[run.status] || run.status;
   const processed = (run.done || 0) + (run.failed || 0);
   const verb = zip ? 'collected' : inventory ? 'exported' : 'saved';
-  $('progress-count').textContent = report
-    ? `${run.rows || 0} row(s) · ${run.done || 0} / ${run.total || 0} request(s)`
+  $('progress-count').textContent = items
+    ? `${processed} / ${run.total || 0} item(s) · ${run.files || 0} file(s)${run.failed ? ` · ${run.failed} with problems` : ''}`
+    : report
+      ? `${run.rows || 0} row(s) · ${run.done || 0} / ${run.total || 0} request(s)`
     : `${run.done || 0} ${verb}${run.failed ? ` · ${run.failed} failed` : ''} / ${run.total || 0}`;
   $('bar-fill').style.width = run.total ? `${Math.round((processed / run.total) * 100)}%` : running ? '5%' : '100%';
   const bytes = run.zipBytes || 0;
@@ -411,7 +424,7 @@ function renderRun(run) {
       ? ` (${Math.max(1, Math.round(bytes / 1024))} KB)`
       : ` (${(bytes / 1048576).toFixed(1)} MB)`;
   $('progress-folder').textContent = report
-    ? `${run.zipFile ? 'Saved to' : 'Will save'} Downloads/${run.folder}`
+    ? `${run.zipFile ? 'Saved to' : 'Will save'} Downloads/${run.folder}${run.zipFile ? sizeMb : ''}`
     : zip
       ? run.zipFile
         ? `Saved to Downloads/${run.zipFile}${sizeMb}`
@@ -460,7 +473,7 @@ async function init() {
   const pageReport = (REPORT_PAGES.find(([, pattern]) => pattern.test(path)) || [])[0] || null;
   await loadReports(pageReport);
   $('rep-export').addEventListener('click', exportReport);
-  for (const id of ['rep-page', 'rep-issue', 'rep-start', 'rep-end']) {
+  for (const id of ['rep-page', 'rep-issue', 'rep-start', 'rep-end', 'rep-items']) {
     $(id).addEventListener('change', saveReports);
   }
   $('inv-export').addEventListener('click', exportInventory);
