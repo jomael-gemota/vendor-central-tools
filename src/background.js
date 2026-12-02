@@ -2,9 +2,11 @@ const SCANNER_FILE = 'src/content/scanner.js';
 const PRINT_HOOK_FILE = 'src/content/print-hook.js';
 const API_HOOK_FILE = 'src/content/api-hook.js';
 const INVENTORY_LIB_FILE = 'src/lib/inventory-report.js';
+const REPORTS_LIB_FILE = 'src/lib/payment-reports.js';
+const XLSX_LIB_FILE = 'src/lib/xlsx.js';
 const OFFSCREEN_URL = 'src/offscreen/offscreen.html';
 
-importScripts(`/${INVENTORY_LIB_FILE}`);
+importScripts(`/${INVENTORY_LIB_FILE}`, `/${REPORTS_LIB_FILE}`, `/${XLSX_LIB_FILE}`);
 const OPTIONS_KEY = 'optionsV2';
 const MAX_PAGES = 200;
 const CLICK_CAPTURE_MS = 12000;
@@ -666,7 +668,7 @@ async function ensureOffscreen() {
   await chrome.offscreen.createDocument({
     url: OFFSCREEN_URL,
     reasons: ['BLOBS'],
-    justification: 'Bundle the downloaded agreement PDFs into a single ZIP file.',
+    justification: 'Bundle downloaded agreement PDFs into a ZIP file, and build Excel (.xlsx) report files.',
   });
 }
 
@@ -1344,6 +1346,388 @@ async function startInventoryRun(tabId, { writerTabId, folderName, market, weeks
   await setRun({ ...outcome, current: '', finishedAt: Date.now() });
 }
 
+const REPORT_CALL_GAP_MS = 400;
+const REPORT_MAX_STRIKES = 5;
+const REPORT_CALL_TIMEOUT_MS = 120000;
+const MAX_REPORT_PAGES = 5000;
+const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+let lastReportCallAt = 0;
+
+// Runs in the page's main world so the session cookies apply. Must stay
+// self-contained. HTML answers are parsed here because the service worker
+// has no DOMParser.
+async function vcPageRequest(req) {
+  const readText = async (url, init) => {
+    const res = await fetch(url, { credentials: 'include', ...init });
+    return { res, text: await res.text() };
+  };
+  const htmlDoc = (text) => new DOMParser().parseFromString(text, 'text/html');
+  const pageError = (doc) => {
+    const alert = doc.querySelector(
+      '.a-alert-error .a-alert-content, .a-alert-warning .a-alert-content, kat-alert[variant="danger"]',
+    );
+    const text = alert ? alert.textContent || alert.getAttribute('description') || '' : '';
+    return text.replace(/\s+/g, ' ').trim().slice(0, 300);
+  };
+  try {
+    if (req.op === 'meta-token') {
+      const { res, text } = await readText(req.url);
+      if (!res.ok) return { ok: false, status: res.status, detail: 'Could not open the page to read its security token' };
+      const meta = htmlDoc(text).querySelector(`meta[name="${req.name}"]`);
+      return meta && meta.content
+        ? { ok: true, status: res.status, data: meta.content }
+        : { ok: false, status: res.status, detail: 'The page has no security token (signed out?)' };
+    }
+    if (req.op === 'form-fields') {
+      const { res, text } = await readText(req.url);
+      if (!res.ok) return { ok: false, status: res.status, detail: 'Could not open the page to read its search form' };
+      const doc = htmlDoc(text);
+      const form = doc.getElementById(req.formId) || doc.querySelector(`form[name="${req.formId}"]`);
+      if (!form) return { ok: false, status: res.status, detail: `The page has no ${req.formId} form (signed out?)` };
+      const fields = [];
+      for (const el of form.querySelectorAll('input[name], select[name], textarea[name]')) {
+        if (!el.name || el.disabled || el.type === 'submit' || el.type === 'button') continue;
+        if ((el.type === 'checkbox' || el.type === 'radio') && !el.checked) continue;
+        fields.push([el.name, el.value]);
+      }
+      return { ok: true, status: res.status, data: { fields, action: form.getAttribute('action') || req.url } };
+    }
+
+    const headers = { accept: req.parse === 'json' ? 'application/json' : 'text/html', ...(req.headers || {}) };
+    let body;
+    if (req.json !== undefined) {
+      headers['content-type'] = 'application/json';
+      body = JSON.stringify(req.json);
+    } else if (req.form) {
+      headers['content-type'] = 'application/x-www-form-urlencoded';
+      body = new URLSearchParams(req.form).toString();
+    }
+    const { res, text } = await readText(req.url, { method: req.method || 'GET', headers, body });
+    const retryAfter = res.headers.get('retry-after') || '';
+    if (req.parse === 'json') {
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = null;
+      }
+      if (!res.ok || !json) {
+        const detail =
+          (json && (json.message || json.errorMessage || (json.failureModel && JSON.stringify(json.failureModel)))) ||
+          text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() ||
+          (res.ok ? 'The answer was not JSON (signed out?)' : '');
+        return { ok: false, status: res.status, retryAfter, detail: String(detail).slice(0, 300) };
+      }
+      return { ok: true, status: res.status, data: json };
+    }
+    const doc = htmlDoc(text);
+    if (req.parse === 'coop') {
+      const table = doc.querySelector('#kat-invoice-table');
+      if (!res.ok || !table) {
+        const detail = pageError(doc) || (res.ok ? 'No CoOp invoice table in the answer (signed out?)' : '');
+        return { ok: false, status: res.status, retryAfter, detail };
+      }
+      return { ok: true, status: res.status, data: JSON.parse(table.getAttribute('rowdata') || '[]') };
+    }
+    if (req.parse === 'remittance') {
+      const script = doc.getElementById('remittanceHeaderTable-melodic-data');
+      if (!res.ok || !script) {
+        const detail = pageError(doc) || (res.ok ? 'No remittance table in the answer (signed out?)' : '');
+        return { ok: false, status: res.status, retryAfter, detail };
+      }
+      return { ok: true, status: res.status, data: JSON.parse(script.textContent || '{}').records || [] };
+    }
+    return { ok: false, status: 0, fatal: true, detail: `Unknown parse mode ${req.parse}` };
+  } catch (err) {
+    return { ok: false, status: 0, detail: err.message };
+  }
+}
+
+// Spaces calls out, and retries throttling (429), server errors and dropped
+// connections; anything else (401/403/404/422…) fails at once.
+async function pageRequest(tabId, req, what) {
+  for (let strikes = 1; ; strikes++) {
+    await waitOrCancel(lastReportCallAt + REPORT_CALL_GAP_MS - Date.now());
+    lastReportCallAt = Date.now();
+    let result;
+    try {
+      const [res] = await withTimeout(
+        chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: vcPageRequest, args: [req], world: 'MAIN' }),
+        REPORT_CALL_TIMEOUT_MS,
+        'Vendor Central took more than 2 minutes to answer',
+      );
+      result = (res && res.result) || { ok: false, status: 0, detail: 'No response from the page' };
+    } catch (err) {
+      if (/Cannot access|No tab with id|cannot be scripted/i.test(err.message)) {
+        throw new Error('The Vendor Central tab was closed or moved to another site. Reopen it and export again.');
+      }
+      result = { ok: false, status: 0, detail: err.message };
+    }
+    if (result.ok) return result.data;
+    if (cancelRequested) throw new Error('Cancelled');
+    const reason = `HTTP ${result.status || 'error'}${result.detail ? ` (${result.detail})` : ''}`;
+    const retryable = !result.fatal && (result.status === 0 || result.status === 429 || result.status >= 500);
+    if (!retryable || strikes >= REPORT_MAX_STRIKES) {
+      const signIn = result.status === 401 || result.status === 403 ? ". Make sure you're signed in to Vendor Central" : '';
+      throw new Error(`${what} failed: ${reason}${signIn}`);
+    }
+    const wait =
+      result.status === 429 ? globalThis.VcaeInventory.throttleDelayMs(strikes, result.retryAfter) : 3000 * strikes;
+    await logRun(`${what}: ${reason}; trying again in ${Math.round(wait / 1000)} s…`);
+    await waitOrCancel(wait);
+  }
+}
+
+function utf8Base64(text) {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+// XLSX is a ZIP of XML parts; the offscreen page zips them into a blob URL.
+// Sheet XML goes over in pieces to stay under Chrome's message size limit.
+async function saveWorkbook(sheets, fileName) {
+  const parts = globalThis.VcaeXlsx.workbookParts(sheets);
+  await ensureOffscreen();
+  try {
+    await zipCall({ type: 'zip-reset' });
+    for (const part of parts) {
+      for (let i = 0; i < part.chunks.length; i++) {
+        await zipCall({ type: 'zip-add', name: part.name, base64: utf8Base64(part.chunks[i]), append: i > 0 });
+      }
+    }
+    const built = await zipCall({ type: 'zip-build', mimeType: XLSX_MIME, compress: true });
+    const outcome = await downloadUrl(built.url, fileName);
+    if (!outcome.ok) throw new Error(`Saving the Excel file failed: ${outcome.error}`);
+    return built;
+  } finally {
+    await zipCall({ type: 'zip-release' }).catch(() => {});
+    await closeOffscreen();
+  }
+}
+
+const range = (piece) => `${piece.start} to ${piece.end}`;
+
+const REPORT_COLLECTORS = {
+  async 'coop-deductions'(ctx) {
+    const { splitRange, coopRequest, REPORTS } = globalThis.VcaeReports;
+    const pieces = splitRange(ctx.start, ctx.end, REPORTS['coop-deductions'].chunkDays);
+    ctx.plan(pieces.length);
+    for (const piece of pieces) {
+      const rows = await ctx.request(coopRequest(piece), `CoOp deductions ${range(piece)}`);
+      ctx.add(rows);
+      await ctx.step(`${range(piece)}: ${rows.length} invoice(s)`);
+    }
+  },
+
+  async 'coop-audit'(ctx) {
+    const { splitRange, auditRequest, REPORTS } = globalThis.VcaeReports;
+    const pieces = splitRange(ctx.start, ctx.end, REPORTS['coop-audit'].chunkDays);
+    ctx.plan(pieces.length);
+    for (const piece of pieces) {
+      let next = null;
+      let found = 0;
+      const seen = new Set();
+      for (let page = 1; page <= MAX_REPORT_PAGES; page++) {
+        const data = await ctx.request(auditRequest(piece, next), `Audit postings ${range(piece)}`);
+        const list = data.invoices || [];
+        found += list.length;
+        const added = ctx.add(list);
+        next = data.nextPageStart;
+        if (next === null || next === undefined || next === '' || !added || seen.has(String(next))) break;
+        seen.add(String(next));
+        ctx.plan(1);
+        await ctx.step();
+      }
+      await ctx.step(`${range(piece)}: ${found} posting(s)`);
+    }
+  },
+
+  async invoices(ctx) {
+    const { invoicesRequest, INVOICE_PAGE_ROWS } = globalThis.VcaeReports;
+    const piece = { start: ctx.start, end: ctx.end };
+    let expected = null;
+    try {
+      const count = { ...invoicesRequest(piece, 1), url: '/invoice-management/api/getApplicableTabsWithValues' };
+      const tabs = await ctx.request(count, 'Counting invoices');
+      expected = Number(tabs && tabs.tabsData && tabs.tabsData[0] && tabs.tabsData[0].count);
+      if (!Number.isFinite(expected)) expected = null;
+    } catch (err) {
+      if (err.message === 'Cancelled') throw err;
+    }
+    const pages = expected === null ? 1 : Math.max(1, Math.ceil(expected / INVOICE_PAGE_ROWS));
+    ctx.plan(pages);
+    if (expected !== null) await logRun(`${expected} invoice(s) to read, ${INVOICE_PAGE_ROWS} per page.`);
+    for (let page = 1; page <= MAX_REPORT_PAGES; page++) {
+      const data = await ctx.request(invoicesRequest(piece, page), `Invoices page ${page}`);
+      const list = data.invoiceHeadersList || [];
+      const added = ctx.add(list);
+      await ctx.step(page % 20 === 0 ? `Read ${page} page(s) of invoices…` : '');
+      if (list.length < INVOICE_PAGE_ROWS || !added) break;
+      if (page >= pages) ctx.plan(1);
+    }
+  },
+
+  async remittance(ctx) {
+    const { splitRange, remittanceRequest, REMITTANCE_FORM, REPORTS } = globalThis.VcaeReports;
+    const pieces = splitRange(ctx.start, ctx.end, REPORTS.remittance.chunkDays);
+    ctx.plan(pieces.length);
+    for (const piece of pieces) {
+      // The form carries a fresh security token, so read it again for each search.
+      const form = await ctx.request({ op: 'form-fields', ...REMITTANCE_FORM }, 'Opening the Remittance search form');
+      const records = await ctx.request(remittanceRequest(form, piece), `Remittance ${range(piece)}`);
+      ctx.add(records);
+      await ctx.step(`${range(piece)}: ${records.length} payment(s)`);
+    }
+  },
+
+  async disputes(ctx) {
+    const { disputesRequest, DISPUTES_TOKEN } = globalThis.VcaeReports;
+    const piece = { start: ctx.start, end: ctx.end };
+    const token = await ctx.request({ op: 'meta-token', ...DISPUTES_TOKEN }, 'Reading the Disputes security token');
+    ctx.plan(1);
+    for (let page = 1; page <= MAX_REPORT_PAGES; page++) {
+      const data = await ctx.request(disputesRequest(piece, page, token), `Disputes page ${page}`);
+      const list = data.disputes || [];
+      const added = ctx.add(list);
+      await ctx.step(page % 10 === 0 ? `Read ${page} page(s) of disputes…` : '');
+      if (!data.hasNextPage || !list.length || !added) break;
+      ctx.plan(1);
+    }
+  },
+
+  async chargebacks(ctx) {
+    const { splitRange, halveRange, chargebacksRequest, REPORTS, CHARGEBACK_PAGE_SIZE, CHARGEBACK_WINDOW } =
+      globalThis.VcaeReports;
+    const queue = splitRange(ctx.start, ctx.end, REPORTS.chargebacks.chunkDays);
+    ctx.plan(queue.length);
+    while (queue.length) {
+      const piece = queue.shift();
+      const first = await ctx.request(chargebacksRequest(piece, 0, ctx.issueType), `Chargebacks ${range(piece)}`);
+      const info = first.pageInfo || {};
+      const total = Number(info.totalCount) || 0;
+      if (total >= CHARGEBACK_WINDOW) {
+        const halves = halveRange(piece);
+        if (halves) {
+          queue.unshift(...halves);
+          ctx.plan(2);
+          await ctx.step(`${range(piece)} has 10,000+ chargebacks (the most one search returns); splitting it.`);
+          continue;
+        }
+        ctx.note(`${piece.start} has 10,000+ chargebacks; only the first 10,000 could be read.`);
+        await logRun(`${piece.start} alone has 10,000+ chargebacks; only the first 10,000 can be read.`, 'error');
+      }
+      let list = first.chargebacks || [];
+      ctx.add(list);
+      const limit = Math.min(total || CHARGEBACK_WINDOW, CHARGEBACK_WINDOW);
+      const pages = Math.ceil(limit / CHARGEBACK_PAGE_SIZE);
+      if (pages > 1) ctx.plan(pages - 1);
+      let more = Boolean(info.hasNextPage) && list.length > 0;
+      for (let from = CHARGEBACK_PAGE_SIZE; more && from < limit; from += CHARGEBACK_PAGE_SIZE) {
+        const data = await ctx.request(chargebacksRequest(piece, from, ctx.issueType), `Chargebacks ${range(piece)}`);
+        list = data.chargebacks || [];
+        ctx.add(list);
+        more = Boolean(data.pageInfo && data.pageInfo.hasNextPage) && list.length > 0;
+        await ctx.step();
+      }
+      await ctx.step(`${range(piece)}: ${total} chargeback(s)`);
+    }
+  },
+};
+
+async function startReportRun(tabId, { report, start, end, issueType }) {
+  cancelRequested = false;
+  const R = globalThis.VcaeReports;
+  const def = R.REPORTS[report];
+  const fileName = R.fileNameFor(report, start, end, issueType);
+  await chrome.storage.session.set({
+    run: {
+      status: 'running',
+      mode: 'report',
+      report,
+      reportLabel: def.label,
+      tabId,
+      folder: fileName,
+      total: 0,
+      done: 0,
+      failed: 0,
+      rows: 0,
+      current: range({ start, end }),
+      log: [],
+      startedAt: Date.now(),
+    },
+  });
+
+  const rows = new Map();
+  const unkeyed = [];
+  const notes = [];
+  let total = 0;
+  let done = 0;
+  const ctx = {
+    start,
+    end,
+    issueType,
+    request: (req, what) => pageRequest(tabId, req, what),
+    // Returns how many of `list` were new.
+    add(list) {
+      let added = 0;
+      for (const raw of list || []) {
+        const key = R.rowKey(report, raw);
+        if (key === null) {
+          unkeyed.push(raw);
+          added++;
+        } else if (!rows.has(key)) {
+          rows.set(key, raw);
+          added++;
+        }
+      }
+      return added;
+    },
+    plan(n) {
+      total += n;
+    },
+    async step(message) {
+      done++;
+      await setRun({ done, total: Math.max(total, done), rows: rows.size + unkeyed.length });
+      if (message) await logRun(message);
+    },
+    note(message) {
+      notes.push(message);
+    },
+  };
+
+  let outcome = { status: 'finished' };
+  try {
+    await logRun(`Exporting ${def.menu}, ${start} to ${end}…`);
+    await REPORT_COLLECTORS[report](ctx);
+  } catch (err) {
+    outcome = { status: err.message === 'Cancelled' ? 'cancelled' : 'error', error: err.message };
+    await logRun(outcome.status === 'cancelled' ? 'Stopped by you.' : `Stopped: ${err.message}`, 'error');
+  }
+
+  const all = [...rows.values(), ...unkeyed];
+  if (all.length || outcome.status === 'finished') {
+    if (outcome.status !== 'finished') notes.push('The export was stopped early, so this file is incomplete.');
+    try {
+      await setRun({ status: 'zipping', rows: all.length });
+      await logRun(`Writing ${all.length} row(s) to ${fileName}…`);
+      const sheet = R.buildSheet(report, all);
+      const about = R.aboutSheet(report, { start, end, issueType, rowCount: all.length, exportedAt: Date.now(), notes });
+      await saveWorkbook([sheet, about], fileName);
+      await setRun({ zipFile: fileName });
+      await logRun(`Saved ${fileName} to your Downloads folder.`);
+    } catch (err) {
+      outcome = { status: 'error', error: err.message };
+      await logRun(`Stopped: ${err.message}`, 'error');
+    }
+  }
+  await setRun({ ...outcome, current: '', finishedAt: Date.now() });
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg.type !== 'string' || msg.type.startsWith('zip-')) return false;
   (async () => {
@@ -1378,6 +1762,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           startInventoryRun(msg.tabId, { writerTabId: sender.tab.id, folderName: msg.folderName, market: msg.market, weeks }),
         );
         return { ok: true, weeks: weeks.length };
+      }
+      case 'report-export': {
+        const { run } = await chrome.storage.session.get('run');
+        if (run && (run.status === 'running' || run.status === 'zipping')) {
+          return { ok: false, error: 'A run is already in progress.' };
+        }
+        const { validateRange, ISSUE_TYPES } = globalThis.VcaeReports;
+        const invalid = validateRange(msg.report, msg.start, msg.end);
+        if (invalid) return { ok: false, error: invalid };
+        if (msg.issueType && !ISSUE_TYPES[msg.issueType]) return { ok: false, error: `Unknown issue type: ${msg.issueType}` };
+        const tab = await chrome.tabs.get(msg.tabId).catch(() => null);
+        if (!tab || !/^https:\/\/vendorcentral\.amazon\./i.test(tab.url || '')) {
+          return { ok: false, error: 'Switch to a Vendor Central tab where you are signed in, then export again.' };
+        }
+        const options = { report: msg.report, start: msg.start, end: msg.end, issueType: msg.issueType || 'ALL' };
+        keepAliveWhile(() => startReportRun(msg.tabId, options));
+        return { ok: true };
       }
       case 'cancel':
         cancelRequested = true;
