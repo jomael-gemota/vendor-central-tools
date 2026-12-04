@@ -141,6 +141,21 @@
     return 'pending';
   }
 
+  // Waits between Download Manager checks: 10 s, 15 s, 20 s, then every 30 s.
+  function pollDelayMs(attempt) {
+    return Math.min(30000, 10000 + Math.max(0, attempt) * 5000);
+  }
+
+  // Wait after the `strikes`-th HTTP 429 in a row: what Retry-After asks for
+  // (seconds or an HTTP date), else 30 s doubling each time, up to 5 minutes.
+  function throttleDelayMs(strikes, retryAfter, now = Date.now()) {
+    const fallback = Math.min(300000, 30000 * 2 ** Math.max(0, strikes - 1));
+    const value = String(retryAfter || '').trim();
+    if (!value) return fallback;
+    const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - now;
+    return Number.isFinite(ms) && ms > 0 ? Math.min(600000, Math.max(5000, ms)) : fallback;
+  }
+
   globalThis.VcaeInventory = Object.freeze({
     MARKETS,
     DEFAULT_RANGE,
@@ -151,5 +166,7 @@
     buildReportRequest,
     pickWorkflow,
     workflowState,
+    pollDelayMs,
+    throttleDelayMs,
   });
 })();

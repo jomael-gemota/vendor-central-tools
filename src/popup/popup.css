@@ -423,7 +423,11 @@ h1 {
 }
 
 body[data-view='agreements'] .view-inventory,
-body[data-view='inventory'] .view-agreements {
+body[data-view='agreements'] .view-reports,
+body[data-view='inventory'] .view-agreements,
+body[data-view='inventory'] .view-reports,
+body[data-view='reports'] .view-agreements,
+body[data-view='reports'] .view-inventory {
   display: none !important;
 }
 

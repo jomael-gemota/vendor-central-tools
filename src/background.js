@@ -2,9 +2,11 @@ const SCANNER_FILE = 'src/content/scanner.js';
 const PRINT_HOOK_FILE = 'src/content/print-hook.js';
 const API_HOOK_FILE = 'src/content/api-hook.js';
 const INVENTORY_LIB_FILE = 'src/lib/inventory-report.js';
+const REPORTS_LIB_FILE = 'src/lib/payment-reports.js';
+const XLSX_LIB_FILE = 'src/lib/xlsx.js';
 const OFFSCREEN_URL = 'src/offscreen/offscreen.html';
 
-importScripts(`/${INVENTORY_LIB_FILE}`);
+importScripts(`/${INVENTORY_LIB_FILE}`, `/${REPORTS_LIB_FILE}`, `/${XLSX_LIB_FILE}`);
 const OPTIONS_KEY = 'optionsV2';
 const MAX_PAGES = 200;
 const CLICK_CAPTURE_MS = 12000;
@@ -24,8 +26,36 @@ const DEFAULT_OPTIONS = {
 
 let pendingClick = null;
 let cancelRequested = false;
+let runActive = false;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Chrome stops an idle service worker after ~30 s and timers don't count as
+// activity, but extension API calls do, so a run's long waits need a heartbeat.
+async function keepAliveWhile(task) {
+  runActive = true;
+  const heartbeat = setInterval(() => chrome.runtime.getPlatformInfo().catch(() => {}), 20000);
+  try {
+    return await task();
+  } finally {
+    clearInterval(heartbeat);
+    runActive = false;
+  }
+}
+
+// A worker that just started can't be running the run that session storage
+// says is in progress: the previous worker was stopped mid-run.
+const orphanCheck = (async () => {
+  const { run } = await chrome.storage.session.get('run');
+  if (!runActive && run && (run.status === 'running' || run.status === 'zipping')) {
+    const error =
+      "The extension's background stopped in the middle of the run (Chrome closed it or the extension was reloaded). Click Export or Download to start again.";
+    const log = [...(run.log || []), { message: `Stopped: ${error}`, level: 'error', at: Date.now() }].slice(-300);
+    await chrome.storage.session.set({
+      run: { ...run, status: 'error', error, current: '', log, finishedAt: Date.now(), updatedAt: Date.now() },
+    });
+  }
+})().catch(() => {});
 const today = () => new Date().toISOString().slice(0, 10);
 
 function sanitize(part, fallback = 'agreement') {
@@ -638,7 +668,7 @@ async function ensureOffscreen() {
   await chrome.offscreen.createDocument({
     url: OFFSCREEN_URL,
     reasons: ['BLOBS'],
-    justification: 'Bundle the downloaded agreement PDFs into a single ZIP file.',
+    justification: 'Bundle downloaded agreement PDFs and report files into ZIP files, and build Excel (.xlsx) report files.',
   });
 }
 
@@ -973,12 +1003,25 @@ async function startRun(tabId, selectedItems, options) {
 
 const REQUEST_REPORT_PATH = '/api/retail-analytics/v1/request-report-download';
 const LIST_WORKFLOWS_PATH = '/api/retail-analytics/v1/list-report-download-workflows';
-const WORKFLOW_POLL_MS = 3000;
 const WORKFLOW_TIMEOUT_MS = 900000;
 const MAX_LIST_ERRORS = 5;
 const WEEK_RETRY_DELAYS_MS = [5000, 20000, 60000];
 const FINAL_PASS_DELAY_MS = 30000;
-const BETWEEN_WEEKS_MS = 1000;
+const BETWEEN_WEEKS_MS = 5000;
+const MAX_THROTTLE_STRIKES = 6;
+const MIN_CALL_GAP_MS = 2000;
+const MAX_CALL_GAP_MS = 30000;
+
+let callGapMs = MIN_CALL_GAP_MS;
+let lastCallAt = 0;
+
+async function waitOrCancel(ms) {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    if (cancelRequested) throw new Error('Cancelled');
+    await sleep(Math.min(1000, until - Date.now()));
+  }
+}
 const SESSION_WAIT_MS = 30000;
 const SESSION_SETTLE_MS = 8000;
 const SESSION_ERRORS = [400, 401, 403];
@@ -1016,17 +1059,39 @@ async function callRetailAnalytics(path, body) {
       ? ''
       : (json && (json.message || json.errorMessage || (json.error && json.error.message) || json.error)) ||
         (json ? JSON.stringify(json) : text);
-    return { ok: res.ok, status: res.status, json, detail: String(detail || '').slice(0, 300), tokenSource };
+    return {
+      ok: res.ok,
+      status: res.status,
+      json,
+      detail: String(detail || '').slice(0, 300),
+      retryAfter: res.headers.get('retry-after') || '',
+      tokenSource,
+    };
   } catch (err) {
     return { ok: false, status: 0, error: err.message, tokenSource };
   }
 }
 
+// Amazon answers HTTP 429 when calls come too fast, so calls are spaced out,
+// and a 429 waits and repeats the same call rather than failing it.
 async function retailAnalytics(tabId, path, body = null) {
-  const [res] = await runInFrames(tabId, callRetailAnalytics, [path, body], [0], 'MAIN');
-  const result = res ? res.result : { ok: false, status: 0, error: 'No response from the page' };
-  if (result.ok) return result.json || {};
   const call = path.split('/').pop();
+  let result;
+  for (let strikes = 1; ; strikes++) {
+    await waitOrCancel(lastCallAt + callGapMs - Date.now());
+    lastCallAt = Date.now();
+    const [res] = await runInFrames(tabId, callRetailAnalytics, [path, body], [0], 'MAIN');
+    result = res ? res.result : { ok: false, status: 0, error: 'No response from the page' };
+    if (result.ok) {
+      callGapMs = Math.max(MIN_CALL_GAP_MS, Math.round(callGapMs * 0.9));
+      return result.json || {};
+    }
+    if (result.status !== 429 || strikes >= MAX_THROTTLE_STRIKES) break;
+    callGapMs = Math.min(MAX_CALL_GAP_MS, callGapMs * 2);
+    const wait = globalThis.VcaeInventory.throttleDelayMs(strikes, result.retryAfter);
+    await logRun(`Amazon is limiting how fast requests can be sent (HTTP 429 on ${call}); waiting ${Math.round(wait / 1000)} s…`);
+    await waitOrCancel(wait);
+  }
   const err = new Error(
     result.error
       ? `${call}: ${result.error}`
@@ -1080,6 +1145,7 @@ async function exportWeekWithRetries(tabId, writerTabId, market, week, range) {
     } catch (err) {
       if (err.fatal || err.message === 'Cancelled') throw err;
       if (err.timedOut) return { ok: false, timedOut: true, target: err.target, error: err.message };
+      if (err.status === 429) return { ok: false, error: err.message };
       error = err;
       if (attempt === WEEK_RETRY_DELAYS_MS.length) break;
       await logRun(`Week ${range} failed (${err.message}); retrying…`);
@@ -1115,22 +1181,23 @@ async function writeInventoryCsv(writerTabId, market, saveAs, url) {
 }
 
 async function exportInventoryWeek(tabId, writerTabId, marketId, week) {
-  const { buildReportRequest, savedFileNameFor, pickWorkflow, workflowState } = globalThis.VcaeInventory;
+  const { buildReportRequest, savedFileNameFor, pickWorkflow, workflowState, pollDelayMs } = globalThis.VcaeInventory;
   const request = buildReportRequest(marketId, week);
   const saveAs = savedFileNameFor(marketId, week);
   const requestedAt = Date.now();
   const { referenceId } = await retailAnalytics(tabId, REQUEST_REPORT_PATH, request);
   const target = { fileName: request.fileName, referenceId, requestedAt };
   let listErrors = 0;
-  while (Date.now() < requestedAt + WORKFLOW_TIMEOUT_MS) {
-    if (cancelRequested) throw new Error('Cancelled');
-    await sleep(WORKFLOW_POLL_MS);
+  for (let polls = 0; Date.now() < requestedAt + WORKFLOW_TIMEOUT_MS; polls++) {
+    await waitOrCancel(pollDelayMs(polls));
     let workflows;
     try {
       ({ workflows } = await retailAnalytics(tabId, LIST_WORKFLOWS_PATH));
       listErrors = 0;
     } catch (err) {
-      if (err.fatal || ++listErrors >= MAX_LIST_ERRORS) throw err;
+      // Requesting the report again would only add load while Amazon throttles.
+      if (err.status === 429) continue;
+      if (err.fatal || err.message === 'Cancelled' || ++listErrors >= MAX_LIST_ERRORS) throw err;
       continue;
     }
     const workflow = pickWorkflow(workflows, target);
@@ -1170,6 +1237,7 @@ async function saveFinishedSkippedWeeks(tabId, writerTabId, marketId, skipped) {
 
 async function startInventoryRun(tabId, { writerTabId, folderName, market, weeks }) {
   cancelRequested = false;
+  callGapMs = MIN_CALL_GAP_MS;
   const { MARKETS } = globalThis.VcaeInventory;
   const folder = `${folderName}/${market}`;
   await chrome.storage.session.set({
@@ -1278,9 +1346,619 @@ async function startInventoryRun(tabId, { writerTabId, folderName, market, weeks
   await setRun({ ...outcome, current: '', finishedAt: Date.now() });
 }
 
+const REPORT_CALL_GAP_MS = 400;
+const REPORT_MAX_STRIKES = 5;
+const REPORT_CALL_TIMEOUT_MS = 120000;
+const MAX_REPORT_PAGES = 5000;
+const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+let lastReportCallAt = 0;
+
+// Runs in the page's main world so the session cookies apply. Must stay
+// self-contained. HTML answers are parsed here because the service worker
+// has no DOMParser.
+async function vcPageRequest(req) {
+  const readText = async (url, init) => {
+    const res = await fetch(url, { credentials: 'include', ...init });
+    return { res, text: await res.text() };
+  };
+  const htmlDoc = (text) => new DOMParser().parseFromString(text, 'text/html');
+  const pageError = (doc) => {
+    const alert = doc.querySelector(
+      '.a-alert-error .a-alert-content, .a-alert-warning .a-alert-content, kat-alert[variant="danger"]',
+    );
+    const text = alert ? alert.textContent || alert.getAttribute('description') || '' : '';
+    return text.replace(/\s+/g, ' ').trim().slice(0, 300);
+  };
+  try {
+    if (req.op === 'meta-token') {
+      const { res, text } = await readText(req.url);
+      if (!res.ok) return { ok: false, status: res.status, detail: 'Could not open the page to read its security token' };
+      const meta = htmlDoc(text).querySelector(`meta[name="${req.name}"]`);
+      return meta && meta.content
+        ? { ok: true, status: res.status, data: meta.content }
+        : { ok: false, status: res.status, detail: 'The page has no security token (signed out?)' };
+    }
+    if (req.op === 'form-fields') {
+      const { res, text } = await readText(req.url);
+      if (!res.ok) return { ok: false, status: res.status, detail: 'Could not open the page to read its search form' };
+      const doc = htmlDoc(text);
+      const form = doc.getElementById(req.formId) || doc.querySelector(`form[name="${req.formId}"]`);
+      if (!form) return { ok: false, status: res.status, detail: `The page has no ${req.formId} form (signed out?)` };
+      const fields = [];
+      for (const el of form.querySelectorAll('input[name], select[name], textarea[name]')) {
+        if (!el.name || el.disabled || el.type === 'submit' || el.type === 'button') continue;
+        if ((el.type === 'checkbox' || el.type === 'radio') && !el.checked) continue;
+        fields.push([el.name, el.value]);
+      }
+      return { ok: true, status: res.status, data: { fields, action: form.getAttribute('action') || req.url } };
+    }
+    if (req.parse === 'binary') {
+      const res = await fetch(req.url, { credentials: 'include', method: req.method || 'GET', headers: req.headers || {} });
+      const contentType = res.headers.get('content-type') || '';
+      const disposition = res.headers.get('content-disposition') || '';
+      const retryAfter = res.headers.get('retry-after') || '';
+      // A web page or a JSON error where a file was expected usually means signed out or no such file.
+      const notFile = /application\/json/i.test(contentType) || (!req.allowHtml && /text\/html/i.test(contentType));
+      if (!res.ok || notFile) {
+        const text = await res.text().catch(() => '');
+        let detail = '';
+        try {
+          const json = JSON.parse(text);
+          detail = json.message || json.errorMessage || (json.failureModel && JSON.stringify(json.failureModel)) || '';
+        } catch {
+          detail = pageError(htmlDoc(text)) || text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        }
+        if (res.ok) detail = `Got ${/json/i.test(contentType) ? 'a message' : 'a web page'} instead of a file${detail ? `: ${detail}` : ' (signed out?)'}`;
+        return { ok: false, status: res.ok ? 200 : res.status, retryAfter, detail: String(detail).slice(0, 300) };
+      }
+      const blob = await res.blob();
+      const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+      return { ok: true, status: res.status, data: { base64, size: blob.size, contentType, disposition } };
+    }
+
+    const headers = { accept: req.parse === 'json' ? 'application/json' : 'text/html', ...(req.headers || {}) };
+    let body;
+    if (req.json !== undefined) {
+      headers['content-type'] = 'application/json';
+      body = JSON.stringify(req.json);
+    } else if (req.form) {
+      headers['content-type'] = 'application/x-www-form-urlencoded';
+      body = new URLSearchParams(req.form).toString();
+    }
+    const { res, text } = await readText(req.url, { method: req.method || 'GET', headers, body });
+    const retryAfter = res.headers.get('retry-after') || '';
+    if (req.parse === 'json') {
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = null;
+      }
+      if (!res.ok || !json) {
+        const detail =
+          (json && (json.message || json.errorMessage || (json.failureModel && JSON.stringify(json.failureModel)))) ||
+          text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() ||
+          (res.ok ? 'The answer was not JSON (signed out?)' : '');
+        return { ok: false, status: res.status, retryAfter, detail: String(detail).slice(0, 300) };
+      }
+      return { ok: true, status: res.status, data: json };
+    }
+    const doc = htmlDoc(text);
+    if (req.parse === 'coop') {
+      const table = doc.querySelector('#kat-invoice-table');
+      if (!res.ok || !table) {
+        const detail = pageError(doc) || (res.ok ? 'No CoOp invoice table in the answer (signed out?)' : '');
+        return { ok: false, status: res.status, retryAfter, detail };
+      }
+      return { ok: true, status: res.status, data: JSON.parse(table.getAttribute('rowdata') || '[]') };
+    }
+    if (req.parse === 'remittance') {
+      const script = doc.getElementById('remittanceHeaderTable-melodic-data');
+      if (!res.ok || !script) {
+        const detail = pageError(doc) || (res.ok ? 'No remittance table in the answer (signed out?)' : '');
+        return { ok: false, status: res.status, retryAfter, detail };
+      }
+      return { ok: true, status: res.status, data: JSON.parse(script.textContent || '{}').records || [] };
+    }
+    return { ok: false, status: 0, fatal: true, detail: `Unknown parse mode ${req.parse}` };
+  } catch (err) {
+    return { ok: false, status: 0, detail: err.message };
+  }
+}
+
+// Spaces calls out, and retries throttling (429), server errors and dropped
+// connections; anything else (401/403/404/422…) fails at once.
+async function pageRequest(tabId, req, what) {
+  for (let strikes = 1; ; strikes++) {
+    await waitOrCancel(lastReportCallAt + REPORT_CALL_GAP_MS - Date.now());
+    lastReportCallAt = Date.now();
+    let result;
+    try {
+      const [res] = await withTimeout(
+        chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: vcPageRequest, args: [req], world: 'MAIN' }),
+        REPORT_CALL_TIMEOUT_MS,
+        'Vendor Central took more than 2 minutes to answer',
+      );
+      result = (res && res.result) || { ok: false, status: 0, detail: 'No response from the page' };
+    } catch (err) {
+      if (/Cannot access|No tab with id|cannot be scripted/i.test(err.message)) {
+        throw new Error('The Vendor Central tab was closed or moved to another site. Reopen it and export again.');
+      }
+      result = { ok: false, status: 0, detail: err.message };
+    }
+    if (result.ok) return result.data;
+    if (cancelRequested) throw new Error('Cancelled');
+    const reason = `HTTP ${result.status || 'error'}${result.detail ? ` (${result.detail})` : ''}`;
+    const retryable = !result.fatal && (result.status === 0 || result.status === 429 || result.status >= 500);
+    if (!retryable || strikes >= REPORT_MAX_STRIKES) {
+      const signIn = result.status === 401 || result.status === 403 ? ". Make sure you're signed in to Vendor Central" : '';
+      throw new Error(`${what} failed: ${reason}${signIn}`);
+    }
+    const wait =
+      result.status === 429 ? globalThis.VcaeInventory.throttleDelayMs(strikes, result.retryAfter) : 3000 * strikes;
+    await logRun(`${what}: ${reason}; trying again in ${Math.round(wait / 1000)} s…`);
+    await waitOrCancel(wait);
+  }
+}
+
+function utf8Base64(text) {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+// XLSX is a ZIP of XML parts; the offscreen page zips them into a blob URL.
+// Sheet XML goes over in pieces to stay under Chrome's message size limit.
+async function addWorkbookParts(sheets) {
+  for (const part of globalThis.VcaeXlsx.workbookParts(sheets)) {
+    for (let i = 0; i < part.chunks.length; i++) {
+      await zipCall({ type: 'zip-add', name: part.name, base64: utf8Base64(part.chunks[i]), append: i > 0 });
+    }
+  }
+}
+
+// Base64 length per message; a multiple of 4 so every piece decodes on its own.
+const ZIP_CHUNK_CHARS = 4 * 1024 * 1024;
+
+async function addZipFile(name, base64, store) {
+  let i = 0;
+  do {
+    await zipCall({ type: 'zip-add', name, base64: base64.slice(i, i + ZIP_CHUNK_CHARS), append: i > 0, store });
+    i += ZIP_CHUNK_CHARS;
+  } while (i < base64.length);
+}
+
+async function saveWorkbook(sheets, fileName) {
+  await ensureOffscreen();
+  try {
+    await zipCall({ type: 'zip-reset' });
+    await addWorkbookParts(sheets);
+    const built = await zipCall({ type: 'zip-build', mimeType: XLSX_MIME, compress: true });
+    const outcome = await downloadUrl(built.url, fileName);
+    if (!outcome.ok) throw new Error(`Saving the Excel file failed: ${outcome.error}`);
+    return built;
+  } finally {
+    await zipCall({ type: 'zip-release' }).catch(() => {});
+    await closeOffscreen();
+  }
+}
+
+const range = (piece) => `${piece.start} to ${piece.end}`;
+
+const REPORT_COLLECTORS = {
+  async 'coop-deductions'(ctx) {
+    const { splitRange, coopRequest, REPORTS } = globalThis.VcaeReports;
+    const pieces = splitRange(ctx.start, ctx.end, REPORTS['coop-deductions'].chunkDays);
+    ctx.plan(pieces.length);
+    for (const piece of pieces) {
+      const rows = await ctx.request(coopRequest(piece), `CoOp deductions ${range(piece)}`);
+      ctx.add(rows);
+      await ctx.step(`${range(piece)}: ${rows.length} invoice(s)`);
+    }
+  },
+
+  async 'coop-audit'(ctx) {
+    const { splitRange, auditRequest, REPORTS } = globalThis.VcaeReports;
+    const pieces = splitRange(ctx.start, ctx.end, REPORTS['coop-audit'].chunkDays);
+    ctx.plan(pieces.length);
+    for (const piece of pieces) {
+      let next = null;
+      let found = 0;
+      const seen = new Set();
+      for (let page = 1; page <= MAX_REPORT_PAGES; page++) {
+        const data = await ctx.request(auditRequest(piece, next), `Audit postings ${range(piece)}`);
+        const list = data.invoices || [];
+        found += list.length;
+        const added = ctx.add(list);
+        next = data.nextPageStart;
+        if (next === null || next === undefined || next === '' || !added || seen.has(String(next))) break;
+        seen.add(String(next));
+        ctx.plan(1);
+        await ctx.step();
+      }
+      await ctx.step(`${range(piece)}: ${found} posting(s)`);
+    }
+  },
+
+  async invoices(ctx) {
+    const { invoicesRequest, INVOICE_PAGE_ROWS } = globalThis.VcaeReports;
+    const piece = { start: ctx.start, end: ctx.end };
+    let expected = null;
+    try {
+      const count = { ...invoicesRequest(piece, 1), url: '/invoice-management/api/getApplicableTabsWithValues' };
+      const tabs = await ctx.request(count, 'Counting invoices');
+      expected = Number(tabs && tabs.tabsData && tabs.tabsData[0] && tabs.tabsData[0].count);
+      if (!Number.isFinite(expected)) expected = null;
+    } catch (err) {
+      if (err.message === 'Cancelled') throw err;
+    }
+    const pages = expected === null ? 1 : Math.max(1, Math.ceil(expected / INVOICE_PAGE_ROWS));
+    ctx.plan(pages);
+    if (expected !== null) await logRun(`${expected} invoice(s) to read, ${INVOICE_PAGE_ROWS} per page.`);
+    for (let page = 1; page <= MAX_REPORT_PAGES; page++) {
+      const data = await ctx.request(invoicesRequest(piece, page), `Invoices page ${page}`);
+      const list = data.invoiceHeadersList || [];
+      const added = ctx.add(list);
+      await ctx.step(page % 20 === 0 ? `Read ${page} page(s) of invoices…` : '');
+      if (list.length < INVOICE_PAGE_ROWS || !added) break;
+      if (page >= pages) ctx.plan(1);
+    }
+  },
+
+  async remittance(ctx) {
+    const { splitRange, remittanceRequest, REMITTANCE_FORM, REPORTS } = globalThis.VcaeReports;
+    const pieces = splitRange(ctx.start, ctx.end, REPORTS.remittance.chunkDays);
+    ctx.plan(pieces.length);
+    for (const piece of pieces) {
+      // The form carries a fresh security token, so read it again for each search.
+      const form = await ctx.request({ op: 'form-fields', ...REMITTANCE_FORM }, 'Opening the Remittance search form');
+      const market = form.fields.find(([name]) => name === 'marketplaceIds');
+      if (market && market[1]) ctx.shared.marketplaceId = market[1];
+      const records = await ctx.request(remittanceRequest(form, piece), `Remittance ${range(piece)}`);
+      ctx.add(records);
+      await ctx.step(`${range(piece)}: ${records.length} payment(s)`);
+    }
+  },
+
+  async disputes(ctx) {
+    const { disputesRequest, DISPUTES_TOKEN } = globalThis.VcaeReports;
+    const piece = { start: ctx.start, end: ctx.end };
+    const token = await ctx.request({ op: 'meta-token', ...DISPUTES_TOKEN }, 'Reading the Disputes security token');
+    ctx.shared.token = token;
+    ctx.plan(1);
+    for (let page = 1; page <= MAX_REPORT_PAGES; page++) {
+      const data = await ctx.request(disputesRequest(piece, page, token), `Disputes page ${page}`);
+      const list = data.disputes || [];
+      const added = ctx.add(list);
+      await ctx.step(page % 10 === 0 ? `Read ${page} page(s) of disputes…` : '');
+      if (!data.hasNextPage || !list.length || !added) break;
+      ctx.plan(1);
+    }
+  },
+
+  async chargebacks(ctx) {
+    const { splitRange, halveRange, chargebacksRequest, REPORTS, CHARGEBACK_PAGE_SIZE, CHARGEBACK_WINDOW } =
+      globalThis.VcaeReports;
+    const queue = splitRange(ctx.start, ctx.end, REPORTS.chargebacks.chunkDays);
+    ctx.plan(queue.length);
+    while (queue.length) {
+      const piece = queue.shift();
+      const first = await ctx.request(chargebacksRequest(piece, 0, ctx.issueType), `Chargebacks ${range(piece)}`);
+      const info = first.pageInfo || {};
+      const total = Number(info.totalCount) || 0;
+      if (total >= CHARGEBACK_WINDOW) {
+        const halves = halveRange(piece);
+        if (halves) {
+          queue.unshift(...halves);
+          ctx.plan(2);
+          await ctx.step(`${range(piece)} has 10,000+ chargebacks (the most one search returns); splitting it.`);
+          continue;
+        }
+        ctx.note(`${piece.start} has 10,000+ chargebacks; only the first 10,000 could be read.`);
+        await logRun(`${piece.start} alone has 10,000+ chargebacks; only the first 10,000 can be read.`, 'error');
+      }
+      let list = first.chargebacks || [];
+      ctx.add(list);
+      const limit = Math.min(total || CHARGEBACK_WINDOW, CHARGEBACK_WINDOW);
+      const pages = Math.ceil(limit / CHARGEBACK_PAGE_SIZE);
+      if (pages > 1) ctx.plan(pages - 1);
+      let more = Boolean(info.hasNextPage) && list.length > 0;
+      for (let from = CHARGEBACK_PAGE_SIZE; more && from < limit; from += CHARGEBACK_PAGE_SIZE) {
+        const data = await ctx.request(chargebacksRequest(piece, from, ctx.issueType), `Chargebacks ${range(piece)}`);
+        list = data.chargebacks || [];
+        ctx.add(list);
+        more = Boolean(data.pageInfo && data.pageInfo.hasNextPage) && list.length > 0;
+        await ctx.step();
+      }
+      await ctx.step(`${range(piece)}: ${total} chargeback(s)`);
+    }
+  },
+};
+
+// One row's file(s), added to the ZIP through `io` (see exportItems).
+const ITEM_FETCHERS = {
+  async 'coop-deductions'(row, io) {
+    await io.file(globalThis.VcaeReports.coopItemRequest(row, io.origin), '.csv');
+  },
+  async 'coop-audit'(row, io) {
+    const R = globalThis.VcaeReports;
+    const list = await io.request(R.auditReportsRequest(row));
+    const names = (list && list.backupReports) || [];
+    if (!names.length) io.skip('Vendor Central lists no backup report for this posting');
+    for (const name of names) await io.file(R.auditReportRequest(row, name), '.xlsx', name);
+  },
+  async invoices(row, io) {
+    await io.file(globalThis.VcaeReports.invoiceItemRequest(row), '.pdf');
+  },
+  async remittance(row, io) {
+    await io.file(globalThis.VcaeReports.remittanceItemRequest(row, io.shared.marketplaceId || 'ATVPDKIKX0DER'), '.xlsx');
+  },
+  async disputes(row, io) {
+    const R = globalThis.VcaeReports;
+    const group = await io.vendorGroup(row.orgId || 'US');
+    const detail = await io.request(R.disputeDetailRequest(row, group, io.shared.token));
+    await io.text(R.itemPath('disputes', row, '.csv'), R.disputeCsv((detail && detail.dispute) || detail));
+    const docs = await io.request(R.disputeDocumentsRequest(row, group, io.shared.token));
+    for (const doc of (docs && docs.documents) || []) {
+      await io.file(R.disputeAttachmentRequest(row, doc, group), '', doc.fileName);
+    }
+  },
+};
+
+// Stop the item phase when this many rows in a row fail (signed out, page changed…).
+const ITEM_FAIL_STREAK = 10;
+
+// Fetches each row's file(s) into the open offscreen ZIP. Throws only 'Cancelled'
+// (files added so far stay in the ZIP); returns { files, ok, failed, failures, stopped }.
+async function exportItems(tabId, report, rows, ctx) {
+  const R = globalThis.VcaeReports;
+  const used = new Set();
+  const failures = [];
+  const result = { files: 0, ok: 0, failed: 0, failures, stopped: '' };
+  let vendorContext = null;
+  let streak = 0;
+
+  const unique = (path) => {
+    let name = path;
+    for (let n = 2; used.has(name.toLowerCase()); n++) name = path.replace(/(\.[^./]+)?$/, ` (${n})$1`);
+    used.add(name.toLowerCase());
+    return name;
+  };
+  const progress = () =>
+    setRun({ done: result.ok, failed: result.failed, total: rows.length, files: result.files, rows: rows.length });
+
+  await setRun({ status: 'running', phase: 'items', done: 0, failed: 0, total: rows.length, files: 0 });
+  await logRun(`Exporting each row's file (${rows.length} row(s))…`);
+
+  for (const row of rows) {
+    const label = R.itemLabel(report, row);
+    let rowFailed = false;
+    const fail = (error, path = '') => {
+      failures.push({ label, path, error });
+      rowFailed = true;
+    };
+    const io = {
+      origin: ctx.origin,
+      shared: ctx.shared,
+      // One extra try per request; a stale disputes token is read again first.
+      async request(req) {
+        try {
+          return await pageRequest(tabId, req, label);
+        } catch (err) {
+          if (err.message === 'Cancelled' || /tab was closed/.test(err.message)) throw err;
+          let retry = req;
+          if (req.headers && req.headers['anti-csrftoken-a2z'] && /HTTP (401|403)/.test(err.message)) {
+            ctx.shared.token = await pageRequest(tabId, { op: 'meta-token', ...R.DISPUTES_TOKEN }, 'Reading the Disputes security token');
+            retry = { ...req, headers: { ...req.headers, 'anti-csrftoken-a2z': ctx.shared.token } };
+          }
+          await waitOrCancel(2000);
+          return pageRequest(tabId, retry, label);
+        }
+      },
+      async vendorGroup(marketplace) {
+        if (!vendorContext) vendorContext = await io.request(R.DISPUTE_CONTEXT_REQUEST);
+        const group = R.vendorGroupFor(vendorContext, marketplace);
+        if (group === null || group === undefined) throw new Error(`No vendor group for marketplace ${marketplace}`);
+        return group;
+      },
+      async file(req, fallbackExt, name) {
+        try {
+          const got = await io.request(req);
+          if (!got.size) throw new Error('Vendor Central sent an empty file');
+          const ext = R.extFor(got.contentType, got.disposition, fallbackExt);
+          await addZipFile(unique(R.itemPath(report, row, ext, name)), got.base64, R.isCompressed(ext));
+          result.files++;
+        } catch (err) {
+          if (err.message === 'Cancelled' || /tab was closed/.test(err.message)) throw err;
+          fail(err.message, name || '');
+        }
+      },
+      async text(path, text) {
+        await addZipFile(unique(path), utf8Base64(text), false);
+        result.files++;
+      },
+      skip(reason) {
+        failures.push({ label, path: '', error: reason });
+      },
+    };
+
+    try {
+      await ITEM_FETCHERS[report](row, io);
+    } catch (err) {
+      if (err.message === 'Cancelled' || /tab was closed/.test(err.message)) throw err;
+      fail(err.message);
+    }
+    if (rowFailed) {
+      result.failed++;
+      streak++;
+      await logRun(`${label}: ${failures[failures.length - 1].error}`, 'error');
+    } else {
+      result.ok++;
+      streak = 0;
+    }
+    const n = result.ok + result.failed;
+    await progress();
+    if (n % 25 === 0) await logRun(`${n} / ${rows.length} rows, ${result.files} file(s)…`);
+    if (streak >= ITEM_FAIL_STREAK) {
+      result.stopped = `${ITEM_FAIL_STREAK} rows in a row failed, so the rest were skipped. Check that you're still signed in, then export again.`;
+      await logRun(result.stopped, 'error');
+      break;
+    }
+  }
+  return result;
+}
+
+async function startReportRun(tabId, { report, start, end, issueType, withItems }) {
+  cancelRequested = false;
+  const R = globalThis.VcaeReports;
+  const def = R.REPORTS[report];
+  const items = Boolean(withItems) && R.hasItemFiles(report);
+  const listName = R.fileNameFor(report, start, end, issueType);
+  const fileName = items ? R.fileNameFor(report, start, end, issueType, 'zip') : listName;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const origin = tab && tab.url ? new URL(tab.url).origin : 'https://vendorcentral.amazon.com';
+  await chrome.storage.session.set({
+    run: {
+      status: 'running',
+      mode: 'report',
+      report,
+      reportLabel: def.label,
+      tabId,
+      folder: fileName,
+      total: 0,
+      done: 0,
+      failed: 0,
+      rows: 0,
+      current: range({ start, end }),
+      log: [],
+      startedAt: Date.now(),
+    },
+  });
+
+  const rows = new Map();
+  const unkeyed = [];
+  const notes = [];
+  let total = 0;
+  let done = 0;
+  const ctx = {
+    start,
+    end,
+    issueType,
+    origin,
+    shared: {},
+    request: (req, what) => pageRequest(tabId, req, what),
+    // Returns how many of `list` were new.
+    add(list) {
+      let added = 0;
+      for (const raw of list || []) {
+        const key = R.rowKey(report, raw);
+        if (key === null) {
+          unkeyed.push(raw);
+          added++;
+        } else if (!rows.has(key)) {
+          rows.set(key, raw);
+          added++;
+        }
+      }
+      return added;
+    },
+    plan(n) {
+      total += n;
+    },
+    async step(message) {
+      done++;
+      await setRun({ done, total: Math.max(total, done), rows: rows.size + unkeyed.length });
+      if (message) await logRun(message);
+    },
+    note(message) {
+      notes.push(message);
+    },
+  };
+
+  let outcome = { status: 'finished' };
+  try {
+    await logRun(`Exporting ${def.menu}, ${start} to ${end}…`);
+    await REPORT_COLLECTORS[report](ctx);
+  } catch (err) {
+    outcome = { status: err.message === 'Cancelled' ? 'cancelled' : 'error', error: err.message };
+    await logRun(outcome.status === 'cancelled' ? 'Stopped by you.' : `Stopped: ${err.message}`, 'error');
+  }
+
+  const all = [...rows.values(), ...unkeyed];
+  if (all.length || outcome.status === 'finished') {
+    const listDone = outcome.status === 'finished';
+    if (!listDone) notes.push('The export was stopped early, so this file is incomplete.');
+    if (items && all.length) {
+      notes.push(listDone ? "Each row's own file is in the items folder of the ZIP." : 'Row files were not exported because the list is incomplete.');
+    }
+    try {
+      await setRun({ status: 'zipping', rows: all.length });
+      await logRun(`Writing ${all.length} row(s) to ${listName}…`);
+      const sheet = R.buildSheet(report, all);
+      const about = R.aboutSheet(report, { start, end, issueType, rowCount: all.length, exportedAt: Date.now(), notes });
+      if (!items) {
+        await saveWorkbook([sheet, about], fileName);
+      } else {
+        await ensureOffscreen();
+        try {
+          await zipCall({ type: 'zip-reset' });
+          await addWorkbookParts([sheet, about]);
+          await zipCall({ type: 'zip-pack', name: listName, compress: true });
+          if (listDone && all.length) {
+            let got = null;
+            try {
+              got = await exportItems(tabId, report, all, ctx);
+            } catch (err) {
+              if (err.message !== 'Cancelled') throw err;
+              outcome = { status: 'cancelled' };
+              await logRun('Stopped by you; saving what was exported so far.', 'error');
+            }
+            const failures = got ? got.failures : [];
+            if (failures.length) {
+              await addZipFile('items/_not exported.csv', utf8Base64(R.failuresCsv(failures)), false);
+            }
+            if (got) {
+              await logRun(
+                `Row files: ${got.files} file(s) for ${got.ok} row(s)${got.failed ? `; ${got.failed} row(s) had problems (see items/_not exported.csv)` : ''}.`,
+                got.failed ? 'error' : 'info',
+              );
+              if (got.stopped) outcome = { status: 'error', error: got.stopped };
+            }
+            await setRun({ status: 'zipping', phase: '' });
+          }
+          await logRun(`Writing ${fileName}…`);
+          const built = await zipCall({ type: 'zip-build', compress: true });
+          await setRun({ zipBytes: built.size });
+          const saved = await downloadUrl(built.url, fileName);
+          if (!saved.ok) throw new Error(`Saving the ZIP failed: ${saved.error}`);
+        } finally {
+          await zipCall({ type: 'zip-release' }).catch(() => {});
+          await closeOffscreen();
+        }
+      }
+      await setRun({ zipFile: fileName });
+      await logRun(`Saved ${fileName} to your Downloads folder.`);
+    } catch (err) {
+      outcome = { status: 'error', error: err.message };
+      await logRun(`Stopped: ${err.message}`, 'error');
+    }
+  }
+  await setRun({ ...outcome, current: '', finishedAt: Date.now() });
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg.type !== 'string' || msg.type.startsWith('zip-')) return false;
   (async () => {
+    await orphanCheck;
     switch (msg.type) {
       case 'scan': {
         const options = { ...(await getOptions()), ...(msg.options || {}) };
@@ -1294,7 +1972,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return { ok: false, error: 'A download run is already in progress.' };
         }
         const options = { ...(await getOptions()), ...(msg.options || {}) };
-        startRun(msg.tabId, msg.items, options);
+        keepAliveWhile(() => startRun(msg.tabId, msg.items, options));
         return { ok: true };
       }
       case 'inventory-export': {
@@ -1307,11 +1985,38 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const weeks = weeksBetween(msg.start, msg.end);
         if (!weeks.length) return { ok: false, error: 'No full Monday–Sunday week falls between those dates.' };
         if (!sender.tab || !msg.folderName) return { ok: false, error: 'Start the export from the export tab.' };
-        startInventoryRun(msg.tabId, { writerTabId: sender.tab.id, folderName: msg.folderName, market: msg.market, weeks });
+        keepAliveWhile(() =>
+          startInventoryRun(msg.tabId, { writerTabId: sender.tab.id, folderName: msg.folderName, market: msg.market, weeks }),
+        );
         return { ok: true, weeks: weeks.length };
+      }
+      case 'report-export': {
+        const { run } = await chrome.storage.session.get('run');
+        if (run && (run.status === 'running' || run.status === 'zipping')) {
+          return { ok: false, error: 'A run is already in progress.' };
+        }
+        const { validateRange, ISSUE_TYPES } = globalThis.VcaeReports;
+        const invalid = validateRange(msg.report, msg.start, msg.end);
+        if (invalid) return { ok: false, error: invalid };
+        if (msg.issueType && !ISSUE_TYPES[msg.issueType]) return { ok: false, error: `Unknown issue type: ${msg.issueType}` };
+        const tab = await chrome.tabs.get(msg.tabId).catch(() => null);
+        if (!tab || !/^https:\/\/vendorcentral\.amazon\./i.test(tab.url || '')) {
+          return { ok: false, error: 'Switch to a Vendor Central tab where you are signed in, then export again.' };
+        }
+        const options = {
+          report: msg.report,
+          start: msg.start,
+          end: msg.end,
+          issueType: msg.issueType || 'ALL',
+          withItems: msg.withItems !== false,
+        };
+        keepAliveWhile(() => startReportRun(msg.tabId, options));
+        return { ok: true };
       }
       case 'cancel':
         cancelRequested = true;
+        return { ok: true };
+      case 'ping':
         return { ok: true };
       case 'clear':
         await chrome.storage.session.remove('run');

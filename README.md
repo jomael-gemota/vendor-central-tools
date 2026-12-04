@@ -123,8 +123,72 @@ Each report gets up to 15 minutes to finish in the Download Manager. A week that
 ready is skipped (not requested again) and the next week starts; at the end the Download
 Manager is checked once more, and skipped weeks that have finished by then are saved.
 
+The Download Manager is checked after 10 s, 15 s and 20 s, then every 30 s, with at least 2 s
+between any two requests. If Amazon answers **HTTP 429 (too many requests)**, the extension
+waits (as long as Amazon asks, otherwise 30 s, doubling up to 5 minutes) and repeats the same
+request instead of requesting the week again; the log shows each wait. Keep the dashboard's
+own Download Manager drawer closed during a run, since it polls the same list.
+
 While a run is going, its progress shows only under its own tab in the popup (**Inventory
-CSVs** or **Agreement PDFs**). Only one run can go at a time.
+CSVs**, **Agreement PDFs** or **Excel reports**). Only one run can go at a time.
+
+## Excel reports (payments and chargebacks)
+
+A third function exports one Excel file (`.xlsx`) per page and date range:
+
+| Page | Date range filters on | Searches split into |
+| --- | --- | --- |
+| Payments › CoOp › CoOp Deductions | invoice date | 365-day pieces |
+| Payments › CoOp › Audit Postings/Deductions | billed date | 365-day pieces |
+| Payments › Invoices › All Invoices (Submitted tab, all statuses) | invoice date | one search |
+| Payments › Remittance › Remittance payments | payment date | 90-day pieces |
+| Payments › Dispute Management › Manage Disputes | dispute creation date | one search |
+| Reports › Operational Performance › Chargebacks List | issue date (source creation date) | 31-day pieces, halved again where a piece has 10,000+ chargebacks |
+
+1. Sign in to Vendor Central and stay on any Vendor Central tab (it doesn't have to be the
+   page you're exporting).
+2. Click the extension icon and open **Excel reports**. On one of the pages above, that page
+   is already picked; otherwise choose it under **Page**. For Chargebacks you can also pick
+   one issue type, or leave **All issue types**.
+3. Set **From** and **To** (the default is the last 90 days) and click **Export to Excel**
+   (**Export to ZIP** when each item is exported too; see below).
+
+The extension reads every row with the same requests the pages themselves make (no clicking
+through table pages), splitting long ranges into the pieces Vendor Central accepts. It waits
+0.4 s between requests and retries throttled or failed requests up to 5 times. The file is
+saved to Downloads as, for example, `VendorCentral Chargebacks 2026-09-04 to 2026-12-02.xlsx`.
+It has the data sheet, with a frozen header row, filters, real dates and numbers, and newest rows
+first, plus an **About** sheet with the page, range and row count. Dates are in UTC, as Vendor
+Central shows them. Chargebacks get an extra `Attr: …` column for every issue-type-specific
+detail. If a run fails partway through, what was read so far is still saved, and the About
+sheet says the file is incomplete.
+
+### Each item's own file
+
+On every page except Chargebacks, **Also export each item** (on by default) also downloads
+each row's own file, the same one its row action gives you on Vendor Central. Everything goes
+into one ZIP per export, for example `VendorCentral Disputes 2026-12-01 to 2026-12-02.zip`:
+
+```
+VendorCentral Disputes 2026-12-01 to 2026-12-02.xlsx   the list, as above
+items/Dispute DSPT10036738911.csv                      one file per row
+items/Dispute DSPT10036738911 attachments/<file>        the dispute's attachments
+items/_not exported.csv                                only if some items failed
+```
+
+| Page | Each item's file |
+| --- | --- |
+| CoOp Deductions | `CoOp <invoice>.csv` (the invoice's CSV download) |
+| Audit Postings/Deductions | `Audit <invoice> <report>.xlsx`, one per backup report |
+| All Invoices | `Invoice <invoice>.pdf` (the printable invoice; PDF is the only format) |
+| Remittance payments | `Remittance <number> (<payment ID>).xlsx` |
+| Manage Disputes | `Dispute <ID>.csv` (summary and line items) plus its attachments |
+
+Items are fetched one at a time with the same pacing as the list, so large ranges take a while.
+An item that keeps failing is listed in `items/_not exported.csv` with the error, and the run
+moves on; after 10 failures in a row it stops fetching items and saves what it has. Cancelling
+during the item phase still saves a ZIP with the items fetched so far. Untick the box (or pick
+Chargebacks) to get just the `.xlsx`, as before.
 
 ## How it works
 
@@ -196,7 +260,7 @@ npm run fixture    # mock Agreements page at http://127.0.0.1:47321/vcnext/finan
 npm run package    # dist/vendor-central-agreement-extractor/ (load this) + a .zip of it
 ```
 
-`npm run check` covers linting, the scanner and ZIP unit tests, and checking that every file
+`npm run check` covers linting, the unit tests (scanner, ZIP, Excel writer, report requests and rows), and checking that every file
 the manifest references exists. It does not run browser end-to-end tests.
 
 The mock page from `npm run fixture` copies the real table's columns, uses Amazon-style
@@ -217,13 +281,15 @@ src/content/scanner.js    Injected on demand: table/row detection, agreement win
 src/content/print-hook.js Main-world hook loaded at page start: suppresses print dialogs during a run
 src/content/api-hook.js   Main-world hook loaded at page start: records Retail Analytics request headers
 src/lib/inventory-report.js Inventory export: weeks, payloads, file names, Download Manager matching
+src/lib/payment-reports.js Excel reports: date pieces, request bodies, row mapping, columns, file names
+src/lib/xlsx.js           Dependency-free Excel (.xlsx) sheet writer
 src/popup/                Toolbar popup UI
 src/export/               Inventory export tab: save-folder access, writes the CSVs, shows progress
 src/lib/folder-store.js   Remembers the chosen save folder (IndexedDB)
 src/offscreen/            Hidden page that assembles the ZIP (service workers can't make blob URLs)
-src/lib/zip.js            Dependency-free ZIP writer
+src/lib/zip.js            Dependency-free ZIP writer (stored, or deflated for Excel files)
 fixtures/agreements.html  Mock Agreements page for manual testing
 scripts/                  Fixture server, packager and manifest validator
-tests/                    Scanner, print hook and ZIP unit tests
+tests/                    Scanner, print hook, ZIP, Excel writer and report unit tests
 design-log/               Design decisions
 ```

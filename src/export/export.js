@@ -140,6 +140,7 @@ function renderRun(run) {
 
 async function init() {
   ownTabId = (await chrome.tabs.getCurrent())?.id ?? null;
+  await chrome.runtime.sendMessage({ type: 'ping' }).catch(() => {});
   $('grant').addEventListener('click', grant);
   $('change').addEventListener('click', changeFolder);
   $('cancel').addEventListener('click', () => chrome.runtime.sendMessage({ type: 'cancel' }));

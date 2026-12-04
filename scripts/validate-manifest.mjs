@@ -20,6 +20,8 @@ const referenced = [
   'src/offscreen/offscreen.js',
   'src/lib/zip.js',
   'src/lib/inventory-report.js',
+  'src/lib/payment-reports.js',
+  'src/lib/xlsx.js',
 ].filter(Boolean);
 
 if (!manifest.permissions?.includes('debugger')) errors.push('"debugger" permission is required to print agreements to PDF');
@@ -37,7 +39,15 @@ for (const page of [manifest.action.default_popup, 'src/offscreen/offscreen.html
 }
 
 const background = readFileSync(join(root, manifest.background.service_worker), 'utf8');
-for (const constant of ['SCANNER_FILE', 'PRINT_HOOK_FILE', 'API_HOOK_FILE', 'INVENTORY_LIB_FILE', 'OFFSCREEN_URL']) {
+for (const constant of [
+  'SCANNER_FILE',
+  'PRINT_HOOK_FILE',
+  'API_HOOK_FILE',
+  'INVENTORY_LIB_FILE',
+  'REPORTS_LIB_FILE',
+  'XLSX_LIB_FILE',
+  'OFFSCREEN_URL',
+]) {
   const ref = background.match(new RegExp(`${constant} = '([^']+)'`));
   if (!ref || !existsSync(join(root, ref[1]))) errors.push(`background ${constant} path is invalid`);
 }

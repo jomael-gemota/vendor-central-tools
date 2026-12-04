@@ -11,8 +11,19 @@ const DEFAULTS = {
 };
 const OPTIONS_KEY = 'optionsV2';
 const INVENTORY_KEY = 'inventoryV1';
+const REPORTS_KEY = 'reportsV1';
 
 const INVENTORY_DASHBOARD_URL = 'https://vendorcentral.amazon.com/retail-analytics/dashboard/inventory';
+
+// Opening the popup on one of these pages preselects it in Excel reports.
+const REPORT_PAGES = [
+  ['coop-audit', /\/hz\/vendor\/members\/coop.*audit/i],
+  ['coop-deductions', /\/hz\/vendor\/members\/coop/i],
+  ['invoices', /\/invoice-management\//i],
+  ['remittance', /\/hz\/vendor\/members\/remittance/i],
+  ['disputes', /\/disputes\//i],
+  ['chargebacks', /\/scc\/chargebacks|\/kt\/vendor\/members\/(iframe\/)?performance/i],
+];
 
 const state = {
   tab: null,
@@ -100,9 +111,7 @@ function updateDownloadButton(running = false) {
   $('start-page-row').hidden = !allPages;
   const scope = !allPages ? `${n} selected` : from > 1 ? `pages ${from}–last` : 'all pages';
   btn.textContent = running
-    ? state.runView === 'inventory'
-      ? 'Inventory export in progress…'
-      : 'Download in progress…'
+    ? busyLabel()
     : zip
       ? `Download ${scope} as ZIP`
       : `Download ${scope}`;
@@ -269,10 +278,73 @@ function updateInventory() {
   $('inv-export').hidden = !state.onDashboard;
   $('inv-export').disabled = state.running || weeks.length === 0;
   $('inv-export').textContent = state.running
-    ? state.runView === 'agreements'
-      ? 'Agreement download in progress…'
-      : 'Export in progress…'
+    ? busyLabel()
     : `Export ${weeks.length} weekly CSV${weeks.length === 1 ? '' : 's'}`;
+}
+
+function busyLabel() {
+  return {
+    agreements: 'Agreement download in progress…',
+    inventory: 'Inventory export in progress…',
+    reports: 'Excel export in progress…',
+  }[state.runView];
+}
+
+function isoToday(offsetDays = 0) {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+async function loadReports(pageReport) {
+  const { REPORTS, ISSUE_TYPES } = globalThis.VcaeReports;
+  const option = (value, text) => Object.assign(document.createElement('option'), { value, textContent: text });
+  $('rep-page').replaceChildren(...Object.entries(REPORTS).map(([id, r]) => option(id, r.menu)));
+  $('rep-issue').replaceChildren(...Object.entries(ISSUE_TYPES).map(([id, text]) => option(id, text)));
+  const stored = (await chrome.storage.local.get(REPORTS_KEY))[REPORTS_KEY] || {};
+  $('rep-page').value = pageReport || (REPORTS[stored.report] ? stored.report : 'coop-deductions');
+  $('rep-issue').value = ISSUE_TYPES[stored.issueType] ? stored.issueType : 'ALL';
+  $('rep-start').value = stored.start || isoToday(-89);
+  $('rep-end').value = stored.end || isoToday();
+  $('rep-items').checked = stored.withItems !== false;
+  updateReports();
+}
+
+function readReports() {
+  return {
+    report: $('rep-page').value,
+    issueType: $('rep-issue').value,
+    start: $('rep-start').value,
+    end: $('rep-end').value,
+    withItems: $('rep-items').checked,
+  };
+}
+
+function updateReports() {
+  const { report, start, end, withItems } = readReports();
+  const { describePlan, hasItemFiles } = globalThis.VcaeReports;
+  const plan = describePlan(report, start, end);
+  const items = withItems && hasItemFiles(report);
+  $('rep-issue-row').hidden = report !== 'chargebacks';
+  $('rep-items-row').hidden = !hasItemFiles(report);
+  $('rep-summary').textContent = items
+    ? `${plan.text} Each item is fetched one by one, so large ranges can take a while.`
+    : plan.text;
+  $('rep-not-vc').hidden = state.onVendorCentral;
+  $('rep-export').disabled = state.running || !plan.ok || !state.onVendorCentral;
+  $('rep-export').textContent = state.running ? busyLabel() : items ? 'Export to ZIP' : 'Export to Excel';
+}
+
+async function saveReports() {
+  await chrome.storage.local.set({ [REPORTS_KEY]: readReports() });
+  updateReports();
+}
+
+async function exportReport() {
+  showError('');
+  await saveReports();
+  const res = await send({ type: 'report-export', tabId: state.tab.id, ...readReports() });
+  if (!res || !res.ok) showError((res && res.error) || 'Could not start the export');
 }
 
 async function saveInventory() {
@@ -304,8 +376,9 @@ async function exportInventory() {
 function renderRun(run) {
   const panel = $('progress');
   state.running = Boolean(run && (run.status === 'running' || run.status === 'zipping'));
-  state.runView = run ? (run.mode === 'inventory' ? 'inventory' : 'agreements') : null;
+  state.runView = run ? { inventory: 'inventory', report: 'reports' }[run.mode] || 'agreements' : null;
   updateInventory();
+  updateReports();
   if (!run) {
     panel.hidden = true;
     $('progress-error').hidden = true;
@@ -313,24 +386,36 @@ function renderRun(run) {
     return;
   }
   panel.hidden = false;
-  panel.classList.toggle('view-inventory', state.runView === 'inventory');
-  panel.classList.toggle('view-agreements', state.runView === 'agreements');
+  for (const view of ['inventory', 'agreements', 'reports']) {
+    panel.classList.toggle(`view-${view}`, state.runView === view);
+  }
   const running = state.running;
   const zip = run.mode === 'zip';
   const inventory = run.mode === 'inventory';
+  const report = run.mode === 'report';
+  const items = report && run.phase === 'items';
+  const reportZip = report && /\.zip$/i.test(run.folder || '');
   const titles = {
     running: inventory
       ? `Exporting week ${run.current || '…'}`
-      : `${zip ? 'Collecting PDFs' : 'Downloading'}… (page ${run.page || 1})`,
-    zipping: 'Creating ZIP…',
+      : items
+        ? `Exporting each ${run.reportLabel || 'report'} item…`
+        : report
+          ? `Reading ${run.reportLabel || 'report'}…`
+          : `${zip ? 'Collecting PDFs' : 'Downloading'}… (page ${run.page || 1})`,
+    zipping: report && !reportZip ? 'Writing the Excel file…' : 'Creating ZIP…',
     finished: run.failed ? 'Finished with some failures' : 'All done',
-    cancelled: run.zipFile ? 'Cancelled (partial ZIP saved)' : 'Cancelled',
+    cancelled: run.zipFile ? `Cancelled (partial ${report ? 'file' : 'ZIP'} saved)` : 'Cancelled',
     error: 'Stopped with an error',
   };
   $('progress-title').textContent = titles[run.status] || run.status;
   const processed = (run.done || 0) + (run.failed || 0);
   const verb = zip ? 'collected' : inventory ? 'exported' : 'saved';
-  $('progress-count').textContent = `${run.done || 0} ${verb}${run.failed ? ` · ${run.failed} failed` : ''} / ${run.total || 0}`;
+  $('progress-count').textContent = items
+    ? `${processed} / ${run.total || 0} item(s) · ${run.files || 0} file(s)${run.failed ? ` · ${run.failed} with problems` : ''}`
+    : report
+      ? `${run.rows || 0} row(s) · ${run.done || 0} / ${run.total || 0} request(s)`
+    : `${run.done || 0} ${verb}${run.failed ? ` · ${run.failed} failed` : ''} / ${run.total || 0}`;
   $('bar-fill').style.width = run.total ? `${Math.round((processed / run.total) * 100)}%` : running ? '5%' : '100%';
   const bytes = run.zipBytes || 0;
   const sizeMb = !bytes
@@ -338,13 +423,15 @@ function renderRun(run) {
     : bytes < 1048576
       ? ` (${Math.max(1, Math.round(bytes / 1024))} KB)`
       : ` (${(bytes / 1048576).toFixed(1)} MB)`;
-  $('progress-folder').textContent = zip
-    ? run.zipFile
-      ? `Saved to Downloads/${run.zipFile}${sizeMb}`
-      : `Will save Downloads/${run.folder}.zip${sizeMb}`
-    : run.folder
-      ? `Saving to ${inventory ? '' : 'Downloads/'}${run.folder}`
-      : '';
+  $('progress-folder').textContent = report
+    ? `${run.zipFile ? 'Saved to' : 'Will save'} Downloads/${run.folder}${run.zipFile ? sizeMb : ''}`
+    : zip
+      ? run.zipFile
+        ? `Saved to Downloads/${run.zipFile}${sizeMb}`
+        : `Will save Downloads/${run.folder}.zip${sizeMb}`
+      : run.folder
+        ? `Saving to ${inventory ? '' : 'Downloads/'}${run.folder}`
+        : '';
   $('cancel').hidden = !running;
   $('clear').hidden = running;
 
@@ -382,6 +469,13 @@ async function init() {
   await loadOptions();
   await loadInventory(/^https:\/\/vendorcentral\.amazon\.ca\//i.test(tab?.url || ''));
   await showInventoryFolder();
+  const path = state.onVendorCentral ? new URL(tab.url).pathname : '';
+  const pageReport = (REPORT_PAGES.find(([, pattern]) => pattern.test(path)) || [])[0] || null;
+  await loadReports(pageReport);
+  $('rep-export').addEventListener('click', exportReport);
+  for (const id of ['rep-page', 'rep-issue', 'rep-start', 'rep-end', 'rep-items']) {
+    $(id).addEventListener('change', saveReports);
+  }
   $('inv-export').addEventListener('click', exportInventory);
   $('inv-open-dashboard').addEventListener('click', async () => {
     await chrome.tabs.create({ url: INVENTORY_DASHBOARD_URL });
@@ -393,6 +487,7 @@ async function init() {
   for (const id of ['inv-market', 'inv-start', 'inv-end']) {
     $(id).addEventListener('change', saveInventory);
   }
+  await send({ type: 'ping' }).catch(() => {});
   const { run } = await chrome.storage.session.get('run');
   renderRun(run);
 
@@ -419,7 +514,8 @@ async function init() {
     if (area === 'session' && changes.run) renderRun(changes.run.newValue);
   });
 
-  showView(state.onDashboard ? 'inventory' : 'agreements');
+  const reportRunning = state.running && state.runView === 'reports';
+  showView(state.onDashboard ? 'inventory' : pageReport || reportRunning ? 'reports' : 'agreements');
 }
 
 init().catch((err) => showError(friendlyError(err.message)));
