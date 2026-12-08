@@ -37,6 +37,17 @@ test('records headers and body of the page’s Retail Analytics fetch calls and 
   assert.equal(bodies['/api/retail-analytics/v1/list-report-download-workflows'], body);
 });
 
+test('records Disputes calls separately from Retail Analytics', async () => {
+  const { window, hook } = load();
+  const body = '{"pageNumber":1,"marketplace":"CA","vendorGroupId":9}';
+  await window.fetch('/disputes/api/listDisputes', { method: 'POST', headers: { 'x-a': '1' }, body });
+  assert.deepEqual({ ...hook.snapshot().headers }, {});
+  const disputes = hook.snapshotFor('/disputes/api/');
+  assert.deepEqual({ ...disputes.headers }, { 'x-a': '1' });
+  assert.equal(disputes.bodies['/disputes/api/listDisputes'], body);
+  assert.deepEqual({ ...hook.snapshotFor('/unknown/').headers }, {});
+});
+
 test('ignores other endpoints and other origins', async () => {
   const { window, hook } = load();
   await window.fetch('/api/other', { headers: { 'x-a': '1' } });

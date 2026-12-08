@@ -1,30 +1,34 @@
 // Runs in the page's main world at document_start. Records the headers the
-// page itself sends to Retail Analytics APIs (its anti-CSRF token among them)
-// and the last body sent to each API path, so the extension's own calls look
-// exactly like the page's. Nothing is changed or sent anywhere.
+// page itself sends to Retail Analytics and Disputes APIs (its anti-CSRF token
+// among them) and the last body sent to each API path, so the extension's own
+// calls look exactly like the page's. Nothing is changed or sent anywhere.
 (() => {
   const w = globalThis;
   if (w.__vcaeApiHook) return;
 
-  const API_PREFIX = '/api/retail-analytics/';
+  const RETAIL_PREFIX = '/api/retail-analytics/';
+  const PREFIXES = [RETAIL_PREFIX, '/disputes/api/'];
   const NOT_REPLAYED = /^(content-type|content-length|accept)$/i;
-  const headers = {};
-  const bodies = {};
+  const stores = Object.fromEntries(PREFIXES.map((prefix) => [prefix, { headers: {}, bodies: {} }]));
 
+  // { prefix, path } for a same-origin call to one of the recorded APIs.
   const apiPath = (url) => {
     try {
       const u = new URL(String(url), w.location.href);
-      return u.origin === w.location.origin && u.pathname.startsWith(API_PREFIX) ? u.pathname : null;
+      if (u.origin !== w.location.origin) return null;
+      const prefix = PREFIXES.find((p) => u.pathname.startsWith(p));
+      return prefix ? { prefix, path: u.pathname } : null;
     } catch {
       return null;
     }
   };
 
-  const record = (path, pairs, body) => {
+  const record = ({ prefix, path }, pairs, body) => {
+    const store = stores[prefix];
     for (const [name, value] of pairs) {
-      if (!NOT_REPLAYED.test(name)) headers[String(name).toLowerCase()] = String(value);
+      if (!NOT_REPLAYED.test(name)) store.headers[String(name).toLowerCase()] = String(value);
     }
-    if (typeof body === 'string') bodies[path] = body;
+    if (typeof body === 'string') store.bodies[path] = body;
   };
 
   const nativeFetch = w.fetch;
@@ -32,11 +36,11 @@
     w.fetch = function fetch(input, init) {
       try {
         const isRequest = typeof Request !== 'undefined' && input instanceof Request;
-        const path = apiPath(isRequest ? input.url : input);
-        if (path) {
+        const target = apiPath(isRequest ? input.url : input);
+        if (target) {
           const pairs = new Headers(isRequest ? input.headers : undefined);
           new Headers((init && init.headers) || undefined).forEach((value, name) => pairs.set(name, value));
-          record(path, pairs, init && init.body);
+          record(target, pairs, init && init.body);
         }
       } catch {
         // Never break the page's own request.
@@ -50,8 +54,8 @@
     const pending = new WeakMap();
     const { open, setRequestHeader, send } = XHR;
     XHR.open = function (method, url) {
-      const path = apiPath(url);
-      if (path) pending.set(this, { path, pairs: [] });
+      const target = apiPath(url);
+      if (target) pending.set(this, { target, pairs: [] });
       else pending.delete(this);
       return open.apply(this, arguments);
     };
@@ -62,14 +66,20 @@
     };
     XHR.send = function (body) {
       const entry = pending.get(this);
-      if (entry) record(entry.path, entry.pairs, body);
+      if (entry) record(entry.target, entry.pairs, body);
       return send.apply(this, arguments);
     };
   }
 
+  const snapshotFor = (prefix) => {
+    const store = stores[prefix];
+    return store ? { headers: { ...store.headers }, bodies: { ...store.bodies } } : { headers: {}, bodies: {} };
+  };
+
   Object.defineProperty(w, '__vcaeApiHook', {
     value: Object.freeze({
-      snapshot: () => ({ headers: { ...headers }, bodies: { ...bodies } }),
+      snapshot: () => snapshotFor(RETAIL_PREFIX),
+      snapshotFor,
     }),
   });
 })();
