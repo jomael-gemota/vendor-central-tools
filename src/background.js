@@ -1630,13 +1630,30 @@ const REPORT_COLLECTORS = {
   },
 
   async disputes(ctx) {
-    const { disputesRequest, DISPUTES_TOKEN } = globalThis.VcaeReports;
+    const R = globalThis.VcaeReports;
     const piece = { start: ctx.start, end: ctx.end };
-    const token = await ctx.request({ op: 'meta-token', ...DISPUTES_TOKEN }, 'Reading the Disputes security token');
+    const token = await ctx.request({ op: 'meta-token', ...R.DISPUTES_TOKEN }, 'Reading the Disputes security token');
     ctx.shared.token = token;
+    const scope = R.pageDisputeScope(await readDisputesHook(ctx.tabId));
+    ctx.shared.disputeScope = scope;
+    let fromContext = false;
     ctx.plan(1);
     for (let page = 1; page <= MAX_REPORT_PAGES; page++) {
-      const data = await ctx.request(disputesRequest(piece, page, token), `Disputes page ${page}`);
+      let data;
+      try {
+        data = await ctx.request(R.disputesRequest(piece, page, token, scope), `Disputes page ${page}`);
+      } catch (err) {
+        // A marketplace without a default vendor group (e.g. Canada) answers 400
+        // unless the request names the marketplace and vendor group itself.
+        if (fromContext || !/HTTP 400/.test(err.message)) throw err;
+        fromContext = true;
+        const context = await disputeContext(ctx);
+        const picked = R.disputeScopeFromContext(context, R.marketForOrigin(ctx.origin));
+        if (!picked) throw err;
+        scope.fields = { ...scope.fields, ...picked };
+        await logRun(`Using marketplace ${picked.marketplace}, vendor group ${picked.vendorGroupId} for disputes.`);
+        data = await ctx.request(R.disputesRequest(piece, page, token, scope), `Disputes page ${page}`);
+      }
       const list = data.disputes || [];
       const added = ctx.add(list);
       await ctx.step(page % 10 === 0 ? `Read ${page} page(s) of disputes…` : '');
@@ -1684,6 +1701,31 @@ const REPORT_COLLECTORS = {
   },
 };
 
+// Runs in each frame's main world: what api-hook.js saw the Disputes page send.
+// A hook left by an older extension version has no snapshotFor.
+function disputesHookSnapshot() {
+  const hook = globalThis.__vcaeApiHook;
+  return hook && typeof hook.snapshotFor === 'function' ? hook.snapshotFor('/disputes/api/') : null;
+}
+
+async function readDisputesHook(tabId) {
+  const results = await runInFrames(tabId, disputesHookSnapshot, [], undefined, 'MAIN').catch(() => []);
+  const snaps = results.map((r) => r.result);
+  return (
+    snaps.find((s) => s.bodies && s.bodies['/disputes/api/listDisputes']) ||
+    snaps.find((s) => Object.keys(s.headers || {}).length) ||
+    null
+  );
+}
+
+// getVendorContext, read once per export and shared with the item phase.
+async function disputeContext(ctx) {
+  if (!ctx.shared.disputeContext) {
+    ctx.shared.disputeContext = await ctx.request(globalThis.VcaeReports.DISPUTE_CONTEXT_REQUEST, 'Reading the Disputes vendor groups');
+  }
+  return ctx.shared.disputeContext;
+}
+
 // One row's file(s), added to the ZIP through `io` (see exportItems).
 const ITEM_FETCHERS = {
   async 'coop-deductions'(row, io) {
@@ -1704,12 +1746,19 @@ const ITEM_FETCHERS = {
   },
   async disputes(row, io) {
     const R = globalThis.VcaeReports;
-    const group = await io.vendorGroup(row.orgId || 'US');
-    const detail = await io.request(R.disputeDetailRequest(row, group, io.shared.token));
+    const scope = io.shared.disputeScope || { fields: {}, headers: {} };
+    const scoped = (req) => ({ ...req, headers: { ...scope.headers, ...req.headers } });
+    const market = row.orgId || scope.fields.marketplace || 'US';
+    const target = { ...row, orgId: market };
+    const group =
+      scope.fields.vendorGroupId !== undefined && scope.fields.marketplace === market
+        ? scope.fields.vendorGroupId
+        : await io.vendorGroup(market);
+    const detail = await io.request(scoped(R.disputeDetailRequest(target, group, io.shared.token)));
     await io.text(R.itemPath('disputes', row, '.csv'), R.disputeCsv((detail && detail.dispute) || detail));
-    const docs = await io.request(R.disputeDocumentsRequest(row, group, io.shared.token));
+    const docs = await io.request(scoped(R.disputeDocumentsRequest(target, group, io.shared.token)));
     for (const doc of (docs && docs.documents) || []) {
-      await io.file(R.disputeAttachmentRequest(row, doc, group), '', doc.fileName);
+      await io.file(scoped(R.disputeAttachmentRequest(target, doc, group)), '', doc.fileName);
     }
   },
 };
@@ -1724,7 +1773,6 @@ async function exportItems(tabId, report, rows, ctx) {
   const used = new Set();
   const failures = [];
   const result = { files: 0, ok: 0, failed: 0, failures, stopped: '' };
-  let vendorContext = null;
   let streak = 0;
 
   const unique = (path) => {
@@ -1765,8 +1813,8 @@ async function exportItems(tabId, report, rows, ctx) {
         }
       },
       async vendorGroup(marketplace) {
-        if (!vendorContext) vendorContext = await io.request(R.DISPUTE_CONTEXT_REQUEST);
-        const group = R.vendorGroupFor(vendorContext, marketplace);
+        if (!ctx.shared.disputeContext) ctx.shared.disputeContext = await io.request(R.DISPUTE_CONTEXT_REQUEST);
+        const group = R.vendorGroupFor(ctx.shared.disputeContext, marketplace);
         if (group === null || group === undefined) throw new Error(`No vendor group for marketplace ${marketplace}`);
         return group;
       },
@@ -1854,6 +1902,7 @@ async function startReportRun(tabId, { report, start, end, issueType, withItems 
     end,
     issueType,
     origin,
+    tabId,
     shared: {},
     request: (req, what) => pageRequest(tabId, req, what),
     // Returns how many of `list` were new.
