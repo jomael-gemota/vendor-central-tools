@@ -319,6 +319,69 @@ test('the vendor group comes from the disputes vendor context', () => {
   assert.equal(R.vendorGroupFor({ vendorContextDataMap: {} }, 'US'), null);
 });
 
+test('without a scope, the disputes list request is unchanged', () => {
+  const req = R.disputesRequest({ start: '2025-01-01', end: '2025-01-31' }, 2, 'tok');
+  assert.deepEqual(req.headers, { 'anti-csrftoken-a2z': 'tok' });
+  assert.deepEqual(Object.keys(req.json), ['pageNumber', 'pageSize', 'searchCriterion', 'creationDateRange']);
+});
+
+test('a disputes scope names the marketplace and vendor group in the list request', () => {
+  const scope = { fields: { marketplace: 'CA', vendorGroupId: 9, pageNumber: 99 }, headers: { 'x-a': '1', 'anti-csrftoken-a2z': 'old' } };
+  const req = R.disputesRequest({ start: '2025-01-01', end: '2025-01-31' }, 1, 'tok', scope);
+  assert.deepEqual(req.headers, { 'x-a': '1', 'anti-csrftoken-a2z': 'tok' });
+  assert.equal(req.json.marketplace, 'CA');
+  assert.equal(req.json.vendorGroupId, 9);
+  assert.equal(req.json.pageNumber, 1);
+});
+
+test('the page’s own listDisputes call gives the scope fields, not its filters or paging', () => {
+  const snapshot = {
+    headers: { 'anti-csrftoken-a2z': 'page-token', 'x-vendor-group': '9' },
+    bodies: {
+      '/disputes/api/listDisputes': JSON.stringify({
+        pageNumber: 3,
+        pageSize: 25,
+        searchCriterion: 'DISPUTE_ID',
+        disputeStatus: 'OPEN',
+        marketplace: 'CA',
+        vendorGroupId: 9,
+        vendorCode: '',
+      }),
+    },
+  };
+  assert.deepEqual(R.pageDisputeScope(snapshot), { fields: { marketplace: 'CA', vendorGroupId: 9 }, headers: { 'x-vendor-group': '9' } });
+  assert.deepEqual(R.pageDisputeScope(null), { fields: {}, headers: {} });
+  assert.deepEqual(R.pageDisputeScope({ headers: {}, bodies: { '/disputes/api/listDisputes': 'not json' } }).fields, {});
+});
+
+test('the disputes scope comes from the vendor context, preferring the site’s marketplace', () => {
+  const both = { vendorContextDataMap: { marketscopeToVendorGroups: { US: [{ vendorGroupId: 1 }], CA: [{ vendorGroupId: 9 }] } } };
+  assert.deepEqual(R.disputeScopeFromContext(both, 'CA'), { marketplace: 'CA', vendorGroupId: 9 });
+  assert.deepEqual(R.disputeScopeFromContext(both, 'US'), { marketplace: 'US', vendorGroupId: 1 });
+  const canada = { vendorContextDataMap: { marketscopeToVendorGroups: { US: [], CA: [{ vendorGroupId: 9 }] } } };
+  assert.deepEqual(R.disputeScopeFromContext(canada, 'US'), { marketplace: 'CA', vendorGroupId: 9 });
+  assert.equal(R.disputeScopeFromContext({ vendorContextDataMap: {} }, 'US'), null);
+  // Lenox Canada on vendorcentral.amazon.com: the only marketplace is CA.
+  const lenoxCa = {
+    failureModel: null,
+    vendorContextDataMap: {
+      isVendorDoREligibleMap: { CA: false },
+      marketscopeToVendorGroups: { CA: [{ vendorGroupId: 3140870, businessName: 'Lenox', default: true }] },
+      vendorGroupToVendorCodes: { 3140870: ['HX87M', 'Y5834', 'LENQ7', 'TC88T'] },
+    },
+  };
+  assert.deepEqual(R.disputeScopeFromContext(lenoxCa, R.marketForOrigin('https://vendorcentral.amazon.com')), {
+    marketplace: 'CA',
+    vendorGroupId: 3140870,
+  });
+  const twoGroups = { marketscopeToVendorGroups: { CA: [{ vendorGroupId: 1 }, { vendorGroupId: 2, default: true }] } };
+  assert.equal(R.disputeScopeFromContext(twoGroups, 'CA').vendorGroupId, 2);
+  assert.equal(R.vendorGroupFor(twoGroups, 'CA'), 2);
+  assert.equal(R.marketForOrigin('https://vendorcentral.amazon.ca'), 'CA');
+  assert.equal(R.marketForOrigin('https://vendorcentral.amazon.com'), 'US');
+  assert.equal(R.marketForOrigin('not a url'), '');
+});
+
 test('row files get safe, readable paths', () => {
   assert.equal(R.itemPath('invoices', { vendorInvoiceNumber: 'A/B:1' }, '.pdf'), 'items/Invoice A-B-1.pdf');
   assert.equal(R.itemPath('coop-audit', { invoiceId: 'A1' }, '.xlsx', 'Backup_1.xlsx'), 'items/Audit A1 Backup_1.xlsx');

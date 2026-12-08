@@ -214,13 +214,20 @@
 
   const DISPUTES_TOKEN = { url: '/disputes/manage-disputes', name: 'anti-csrftoken-a2z' };
 
-  function disputesRequest(piece, pageNumber, token) {
+  const DISPUTE_LIST_PATH = '/disputes/api/listDisputes';
+  const DISPUTE_SCOPE_KEY = /market|vendor|group|org|scope|account/i;
+
+  // `scope` ({ fields, headers }) picks the marketplace and vendor group when
+  // the signed-in marketplace has no default one (e.g. Canada).
+  function disputesRequest(piece, pageNumber, token, scope) {
+    const { fields = {}, headers = {} } = scope || {};
     return {
       method: 'POST',
-      url: '/disputes/api/listDisputes',
+      url: DISPUTE_LIST_PATH,
       parse: 'json',
-      headers: { 'anti-csrftoken-a2z': token },
+      headers: { ...headers, 'anti-csrftoken-a2z': token },
       json: {
+        ...fields,
         pageNumber,
         pageSize: DISPUTE_PAGE_SIZE,
         searchCriterion: 'DISPUTE_CREATION_DATE_RANGE',
@@ -555,11 +562,69 @@
 
   const DISPUTE_CONTEXT_REQUEST = { url: '/disputes/api/getVendorContext', parse: 'json' };
 
+  // The group flagged `default`, else the first one.
+  const pickGroup = (list) => (list.find((g) => g && g.default) || list[0]).vendorGroupId;
+
   function vendorGroupFor(context, marketplace) {
     const groups = (context && context.vendorContextDataMap) || context || {};
     const byMarket = groups.marketscopeToVendorGroups || {};
     const list = byMarket[marketplace] || Object.values(byMarket)[0] || [];
-    return list.length ? list[0].vendorGroupId : null;
+    return list.length ? pickGroup(list) : null;
+  }
+
+  // The marketplace and vendor-group fields and the headers the Disputes page
+  // sent with its own last listDisputes call (an api-hook.js snapshot).
+  function pageDisputeScope(snapshot) {
+    const scope = { fields: {}, headers: {} };
+    if (!snapshot) return scope;
+    for (const [name, value] of Object.entries(snapshot.headers || {})) {
+      if (!/csrf/i.test(name)) scope.headers[name] = value;
+    }
+    let body = null;
+    try {
+      body = JSON.parse((snapshot.bodies || {})[DISPUTE_LIST_PATH] || 'null');
+    } catch {
+      body = null;
+    }
+    if (body && typeof body === 'object' && !Array.isArray(body)) {
+      for (const [key, value] of Object.entries(body)) {
+        if (DISPUTE_SCOPE_KEY.test(key) && value !== null && value !== undefined && value !== '') scope.fields[key] = value;
+      }
+    }
+    return scope;
+  }
+
+  const MARKET_BY_HOST = {
+    'amazon.com': 'US',
+    'amazon.ca': 'CA',
+    'amazon.com.mx': 'MX',
+    'amazon.com.br': 'BR',
+    'amazon.co.uk': 'UK',
+    'amazon.de': 'DE',
+    'amazon.fr': 'FR',
+    'amazon.it': 'IT',
+    'amazon.es': 'ES',
+    'amazon.nl': 'NL',
+    'amazon.co.jp': 'JP',
+    'amazon.com.au': 'AU',
+    'amazon.in': 'IN',
+  };
+
+  function marketForOrigin(origin) {
+    try {
+      return MARKET_BY_HOST[new URL(origin).hostname.replace(/^vendorcentral\./, '')] || '';
+    } catch {
+      return '';
+    }
+  }
+
+  // { marketplace, vendorGroupId } from getVendorContext: `preferred` if it has
+  // a vendor group, else the first marketplace that has one; null if none does.
+  function disputeScopeFromContext(context, preferred) {
+    const groups = ((context && context.vendorContextDataMap) || context || {}).marketscopeToVendorGroups || {};
+    const markets = Object.keys(groups).filter((m) => Array.isArray(groups[m]) && groups[m].length);
+    const marketplace = markets.includes(preferred) ? preferred : markets[0];
+    return marketplace ? { marketplace, vendorGroupId: pickGroup(groups[marketplace]) } : null;
   }
 
   function disputeBody(row, vendorGroupId) {
@@ -802,6 +867,9 @@
     remittanceItemRequest,
     DISPUTE_CONTEXT_REQUEST,
     vendorGroupFor,
+    pageDisputeScope,
+    marketForOrigin,
+    disputeScopeFromContext,
     disputeDetailRequest,
     disputeDocumentsRequest,
     disputeAttachmentRequest,
