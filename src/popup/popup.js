@@ -23,6 +23,7 @@ const REPORT_PAGES = [
   ['remittance', /\/hz\/vendor\/members\/remittance/i],
   ['disputes', /\/disputes\//i],
   ['chargebacks', /\/scc\/chargebacks|\/kt\/vendor\/members\/(iframe\/)?performance/i],
+  ['purchase-orders', /\/po\/vendor\/members\/po-mgmt/i],
 ];
 
 const state = {
@@ -460,6 +461,7 @@ function showView(view) {
 }
 
 async function init() {
+  $('app-version').textContent = `v${chrome.runtime.getManifest().version}`;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   state.tab = tab;
   state.onVendorCentral = /^https:\/\/vendorcentral\.amazon\./i.test(tab?.url || '');

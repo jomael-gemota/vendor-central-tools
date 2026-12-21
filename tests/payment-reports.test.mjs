@@ -319,6 +319,69 @@ test('the vendor group comes from the disputes vendor context', () => {
   assert.equal(R.vendorGroupFor({ vendorContextDataMap: {} }, 'US'), null);
 });
 
+test('without a scope, the disputes list request is unchanged', () => {
+  const req = R.disputesRequest({ start: '2025-01-01', end: '2025-01-31' }, 2, 'tok');
+  assert.deepEqual(req.headers, { 'anti-csrftoken-a2z': 'tok' });
+  assert.deepEqual(Object.keys(req.json), ['pageNumber', 'pageSize', 'searchCriterion', 'creationDateRange']);
+});
+
+test('a disputes scope names the marketplace and vendor group in the list request', () => {
+  const scope = { fields: { marketplace: 'CA', vendorGroupId: 9, pageNumber: 99 }, headers: { 'x-a': '1', 'anti-csrftoken-a2z': 'old' } };
+  const req = R.disputesRequest({ start: '2025-01-01', end: '2025-01-31' }, 1, 'tok', scope);
+  assert.deepEqual(req.headers, { 'x-a': '1', 'anti-csrftoken-a2z': 'tok' });
+  assert.equal(req.json.marketplace, 'CA');
+  assert.equal(req.json.vendorGroupId, 9);
+  assert.equal(req.json.pageNumber, 1);
+});
+
+test('the page’s own listDisputes call gives the scope fields, not its filters or paging', () => {
+  const snapshot = {
+    headers: { 'anti-csrftoken-a2z': 'page-token', 'x-vendor-group': '9' },
+    bodies: {
+      '/disputes/api/listDisputes': JSON.stringify({
+        pageNumber: 3,
+        pageSize: 25,
+        searchCriterion: 'DISPUTE_ID',
+        disputeStatus: 'OPEN',
+        marketplace: 'CA',
+        vendorGroupId: 9,
+        vendorCode: '',
+      }),
+    },
+  };
+  assert.deepEqual(R.pageDisputeScope(snapshot), { fields: { marketplace: 'CA', vendorGroupId: 9 }, headers: { 'x-vendor-group': '9' } });
+  assert.deepEqual(R.pageDisputeScope(null), { fields: {}, headers: {} });
+  assert.deepEqual(R.pageDisputeScope({ headers: {}, bodies: { '/disputes/api/listDisputes': 'not json' } }).fields, {});
+});
+
+test('the disputes scope comes from the vendor context, preferring the site’s marketplace', () => {
+  const both = { vendorContextDataMap: { marketscopeToVendorGroups: { US: [{ vendorGroupId: 1 }], CA: [{ vendorGroupId: 9 }] } } };
+  assert.deepEqual(R.disputeScopeFromContext(both, 'CA'), { marketplace: 'CA', vendorGroupId: 9 });
+  assert.deepEqual(R.disputeScopeFromContext(both, 'US'), { marketplace: 'US', vendorGroupId: 1 });
+  const canada = { vendorContextDataMap: { marketscopeToVendorGroups: { US: [], CA: [{ vendorGroupId: 9 }] } } };
+  assert.deepEqual(R.disputeScopeFromContext(canada, 'US'), { marketplace: 'CA', vendorGroupId: 9 });
+  assert.equal(R.disputeScopeFromContext({ vendorContextDataMap: {} }, 'US'), null);
+  // Lenox Canada on vendorcentral.amazon.com: the only marketplace is CA.
+  const lenoxCa = {
+    failureModel: null,
+    vendorContextDataMap: {
+      isVendorDoREligibleMap: { CA: false },
+      marketscopeToVendorGroups: { CA: [{ vendorGroupId: 3140870, businessName: 'Lenox', default: true }] },
+      vendorGroupToVendorCodes: { 3140870: ['HX87M', 'Y5834', 'LENQ7', 'TC88T'] },
+    },
+  };
+  assert.deepEqual(R.disputeScopeFromContext(lenoxCa, R.marketForOrigin('https://vendorcentral.amazon.com')), {
+    marketplace: 'CA',
+    vendorGroupId: 3140870,
+  });
+  const twoGroups = { marketscopeToVendorGroups: { CA: [{ vendorGroupId: 1 }, { vendorGroupId: 2, default: true }] } };
+  assert.equal(R.disputeScopeFromContext(twoGroups, 'CA').vendorGroupId, 2);
+  assert.equal(R.vendorGroupFor(twoGroups, 'CA'), 2);
+  assert.equal(R.marketForOrigin('https://vendorcentral.amazon.ca'), 'CA');
+  assert.equal(R.marketForOrigin('https://vendorcentral.amazon.com'), 'US');
+  assert.equal(R.marketForOrigin('not a url'), '');
+});
+
 test('row files get safe, readable paths', () => {
   assert.equal(R.itemPath('invoices', { vendorInvoiceNumber: 'A/B:1' }, '.pdf'), 'items/Invoice A-B-1.pdf');
   assert.equal(R.itemPath('coop-audit', { invoiceId: 'A1' }, '.xlsx', 'Backup_1.xlsx'), 'items/Audit A1 Backup_1.xlsx');
@@ -390,4 +453,134 @@ test('the plan mentions when a range takes several searches', () => {
   assert.match(R.describePlan('remittance', '2026-01-01', '2026-12-31').text, /90 days per search, so it runs 5 searches/);
   assert.doesNotMatch(R.describePlan('invoices', '2026-01-01', '2026-12-31').text, /searches/);
   assert.equal(R.describePlan('invoices', '2026-12-31', '2026-01-01').ok, false);
+});
+
+test('purchase orders search the All sub-tab by local order days and page on the cursor', () => {
+  const piece = { start: '2026-12-01', end: '2026-12-21' };
+  const first = R.purchaseOrdersRequest(piece);
+  assert.equal(first.method, 'POST');
+  assert.equal(first.url, '/po-api/vendor/members/po-mgmt/search/search-po-headers');
+  const criteria = first.json.vcpoHeaderSearchCriteria;
+  assert.equal(criteria.orderDateFrom, new Date(2026, 11, 1).getTime());
+  assert.equal(criteria.orderDateTo, new Date(2026, 11, 22).getTime() - 1);
+  assert.deepEqual(criteria.vendorFacingStatus, []);
+  assert.equal(first.json.pageSize, R.PO_PAGE_SIZE);
+  assert.equal(first.json.vcpoHeaderSortField, 'OrderDateUTC');
+  assert.equal('lastEvaluatedKey' in first.json, false, 'the first page sends no cursor');
+  const key = '[1775023427000,"2RDMOQTX"]';
+  assert.equal(R.purchaseOrdersRequest(piece, key).json.lastEvaluatedKey, key);
+});
+
+test('purchase order rows match the Manage POs grid', () => {
+  const order = Date.UTC(2026, 11, 21, 6, 45);
+  const local = new Date(order);
+  const po = {
+    poId: '2KYMG7LE',
+    vendorStatus: 'po_app_vendor_facing_status_closed',
+    vendor: 'P199Z',
+    totalQuantity: 3,
+    orderDate: order,
+    shipLocation: 'MGE3 - Jefferson, GA',
+    fcSanCode: '9904689',
+    freightTerms: 'po_app_freight_collect',
+    handOffStart: order,
+    handOffEnd: order,
+    cancellationDeadline: order,
+    cancellationState: 'po_app_cancellation_state_partially',
+    foreignCurrencyCode: 'USD',
+    purchasingEntity: 'Amazon.com Services LLC',
+    shippingAddress: { addressName: 'Amazon.com Services, Inc.', addressLine1: '1 Main St', city: 'Jefferson', stateOrRegion: 'GA', zipCode: '30549', districtOrCountry: 'US' },
+    submitted: { items: 3, quantity: 42, inventoryQty: 42, totalCost: 756 },
+    accepted: { items: 3, quantity: 42, inventoryQty: 42, totalCost: 756 },
+    asn: { inventoryQty: 39 },
+    received: { quantity: 39, inventoryQty: 39, totalCost: 702 },
+    cancelled: { quantity: 3, inventoryQty: 3, totalCost: 54 },
+  };
+  const sheet = R.buildSheet('purchase-orders', [po, { poId: '1OPEN', accepted: { quantity: 1, inventoryQty: 1 } }]);
+  assert.equal(sheet.name, 'Purchase Orders');
+  assert.deepEqual(header(sheet).slice(0, 10), [
+    'PO', 'Status', 'Vendor code', 'PO items', 'Order date', 'Ship to location', 'SAN', 'Freight terms', 'Window start', 'Window end',
+  ]);
+  assert.equal(value(sheet, 0, 'Status'), 'Closed');
+  assert.equal(value(sheet, 0, 'Freight terms'), 'Collect');
+  assert.equal(value(sheet, 0, 'Order date'), Date.UTC(local.getFullYear(), local.getMonth(), local.getDate()));
+  assert.equal(value(sheet, 0, 'Requested quantity (cases)'), 42);
+  assert.equal(value(sheet, 0, 'ASN quantity (units)'), 39);
+  assert.equal(value(sheet, 0, 'Remaining quantity (cases)'), 0);
+  assert.equal(value(sheet, 0, 'Remaining quantity (units)'), 3, 'the grid shows "0 cases (3 units)" for this PO');
+  assert.equal(value(sheet, 0, 'Total cancelled cost'), 54);
+  assert.equal(value(sheet, 0, 'Cancellation status'), 'Partially cancelled');
+  assert.equal(value(sheet, 0, 'Ship-to address'), 'Amazon.com Services, Inc., 1 Main St, Jefferson, GA 30549, US');
+  assert.equal(value(sheet, 1, 'Remaining quantity (cases)'), 1);
+  assert.equal(value(sheet, 1, 'Status'), '');
+  assert.equal(R.rowKey('purchase-orders', po), '2KYMG7LE');
+  assert.equal(R.hasItemFiles('purchase-orders'), false);
+  assert.equal(R.poLabel('po_app_cancellation_state_not_cancelled'), 'Not cancelled');
+  assert.equal(R.poLabel('po_app_vendor_facing_status_unconfirmed'), 'Unconfirmed');
+  assert.equal(R.fileNameFor('purchase-orders', '2026-12-01', '2026-12-21'), 'VendorCentral Purchase Orders 2026-12-01 to 2026-12-21.xlsx');
+});
+
+test('purchase orders search the All sub-tab by local order days and page on the cursor', () => {
+  const piece = { start: '2026-12-01', end: '2026-12-21' };
+  const first = R.purchaseOrdersRequest(piece);
+  assert.equal(first.method, 'POST');
+  assert.equal(first.url, '/po-api/vendor/members/po-mgmt/search/search-po-headers');
+  const criteria = first.json.vcpoHeaderSearchCriteria;
+  assert.equal(criteria.orderDateFrom, new Date(2026, 11, 1).getTime());
+  assert.equal(criteria.orderDateTo, new Date(2026, 11, 22).getTime() - 1);
+  assert.deepEqual(criteria.vendorFacingStatus, []);
+  assert.equal(first.json.pageSize, R.PO_PAGE_SIZE);
+  assert.equal(first.json.vcpoHeaderSortField, 'OrderDateUTC');
+  assert.equal('lastEvaluatedKey' in first.json, false, 'the first page sends no cursor');
+  const key = '[1775023427000,"2RDMOQTX"]';
+  assert.equal(R.purchaseOrdersRequest(piece, key).json.lastEvaluatedKey, key);
+});
+
+test('purchase order rows match the Manage POs grid', () => {
+  const order = Date.UTC(2026, 11, 21, 6, 45);
+  const local = new Date(order);
+  const po = {
+    poId: '2KYMG7LE',
+    vendorStatus: 'po_app_vendor_facing_status_closed',
+    vendor: 'P199Z',
+    totalQuantity: 3,
+    orderDate: order,
+    shipLocation: 'MGE3 - Jefferson, GA',
+    fcSanCode: '9904689',
+    freightTerms: 'po_app_freight_collect',
+    handOffStart: order,
+    handOffEnd: order,
+    cancellationDeadline: order,
+    cancellationState: 'po_app_cancellation_state_partially',
+    foreignCurrencyCode: 'USD',
+    purchasingEntity: 'Amazon.com Services LLC',
+    shippingAddress: { addressName: 'Amazon.com Services, Inc.', addressLine1: '1 Main St', city: 'Jefferson', stateOrRegion: 'GA', zipCode: '30549', districtOrCountry: 'US' },
+    submitted: { items: 3, quantity: 42, inventoryQty: 42, totalCost: 756 },
+    accepted: { items: 3, quantity: 42, inventoryQty: 42, totalCost: 756 },
+    asn: { inventoryQty: 39 },
+    received: { quantity: 39, inventoryQty: 39, totalCost: 702 },
+    cancelled: { quantity: 3, inventoryQty: 3, totalCost: 54 },
+  };
+  const sheet = R.buildSheet('purchase-orders', [po, { poId: '1OPEN', accepted: { quantity: 1, inventoryQty: 1 } }]);
+  assert.equal(sheet.name, 'Purchase Orders');
+  assert.deepEqual(header(sheet).slice(0, 10), [
+    'PO', 'Status', 'Vendor code', 'PO items', 'Order date', 'Ship to location', 'SAN', 'Freight terms', 'Window start', 'Window end',
+  ]);
+  assert.equal(value(sheet, 0, 'Status'), 'Closed');
+  assert.equal(value(sheet, 0, 'Freight terms'), 'Collect');
+  assert.equal(value(sheet, 0, 'Order date'), Date.UTC(local.getFullYear(), local.getMonth(), local.getDate()));
+  assert.equal(value(sheet, 0, 'Requested quantity (cases)'), 42);
+  assert.equal(value(sheet, 0, 'ASN quantity (units)'), 39);
+  assert.equal(value(sheet, 0, 'Remaining quantity (cases)'), 0);
+  assert.equal(value(sheet, 0, 'Remaining quantity (units)'), 3, 'the grid shows "0 cases (3 units)" for this PO');
+  assert.equal(value(sheet, 0, 'Total cancelled cost'), 54);
+  assert.equal(value(sheet, 0, 'Cancellation status'), 'Partially cancelled');
+  assert.equal(value(sheet, 0, 'Ship-to address'), 'Amazon.com Services, Inc., 1 Main St, Jefferson, GA 30549, US');
+  assert.equal(value(sheet, 1, 'Remaining quantity (cases)'), 1);
+  assert.equal(value(sheet, 1, 'Status'), '');
+  assert.equal(R.rowKey('purchase-orders', po), '2KYMG7LE');
+  assert.equal(R.hasItemFiles('purchase-orders'), false);
+  assert.equal(R.poLabel('po_app_cancellation_state_not_cancelled'), 'Not cancelled');
+  assert.equal(R.poLabel('po_app_vendor_facing_status_unconfirmed'), 'Unconfirmed');
+  assert.equal(R.fileNameFor('purchase-orders', '2026-12-01', '2026-12-21'), 'VendorCentral Purchase Orders 2026-12-01 to 2026-12-21.xlsx');
 });

@@ -5,9 +5,9 @@ import { JSDOM } from 'jsdom';
 
 const hookSource = readFileSync(new URL('../src/content/api-hook.js', import.meta.url), 'utf8');
 
-function load() {
+function load(respond = () => Promise.resolve('response'), url = 'https://vendorcentral.amazon.com/retail-analytics/dashboard/inventory') {
   const dom = new JSDOM('<body></body>', {
-    url: 'https://vendorcentral.amazon.com/retail-analytics/dashboard/inventory',
+    url,
     runScripts: 'outside-only',
   });
   const { window } = dom;
@@ -16,11 +16,22 @@ function load() {
   window.Request = Request;
   window.fetch = (input, init) => {
     calls.push({ input, init });
-    return Promise.resolve('response');
+    return respond();
   };
+  const nativeFetch = window.fetch;
+  const nativeOpen = window.XMLHttpRequest.prototype.open;
   window.eval(hookSource);
-  return { window, hook: window.__vcaeApiHook, calls };
+  return { window, hook: window.__vcaeApiHook, calls, nativeFetch, nativeOpen };
 }
+
+test('pages that make no recorded calls keep the native fetch and XHR', () => {
+  const po = 'https://vendorcentral.amazon.com/po/vendor/members/po-mgmt/managepos?tabId=all';
+  const { window, hook, nativeFetch, nativeOpen } = load(undefined, po);
+  assert.equal(window.fetch, nativeFetch);
+  assert.equal(window.XMLHttpRequest.prototype.open, nativeOpen);
+  assert.deepEqual({ ...hook.snapshotFor('/disputes/api/').headers }, {});
+  assert.notEqual(load(undefined, 'https://vendorcentral.amazon.com/disputes/manage-disputes').window.fetch, nativeFetch);
+});
 
 test('records headers and body of the page’s Retail Analytics fetch calls and passes them through', async () => {
   const { window, hook, calls } = load();
@@ -37,11 +48,37 @@ test('records headers and body of the page’s Retail Analytics fetch calls and 
   assert.equal(bodies['/api/retail-analytics/v1/list-report-download-workflows'], body);
 });
 
+test('records Disputes calls separately from Retail Analytics', async () => {
+  const { window, hook } = load();
+  const body = '{"pageNumber":1,"marketplace":"CA","vendorGroupId":9}';
+  await window.fetch('/disputes/api/listDisputes', { method: 'POST', headers: { 'x-a': '1' }, body });
+  assert.deepEqual({ ...hook.snapshot().headers }, {});
+  const disputes = hook.snapshotFor('/disputes/api/');
+  assert.deepEqual({ ...disputes.headers }, { 'x-a': '1' });
+  assert.equal(disputes.bodies['/disputes/api/listDisputes'], body);
+  assert.deepEqual({ ...hook.snapshotFor('/unknown/').headers }, {});
+});
+
 test('ignores other endpoints and other origins', async () => {
   const { window, hook } = load();
   await window.fetch('/api/other', { headers: { 'x-a': '1' } });
   await window.fetch('https://example.com/api/retail-analytics/v1/x', { headers: { 'x-b': '1' } });
   assert.deepEqual({ ...hook.snapshot().headers }, {});
+});
+
+test('a failed page fetch still rejects for the page but is not reported as unhandled', async () => {
+  const { window } = load(() => Promise.reject(new TypeError('Failed to fetch')));
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    window.fetch('/po-api/beacon');
+    await assert.rejects(window.fetch('/po-api/other'), /Failed to fetch/);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
 });
 
 test('records headers set on XMLHttpRequest calls', () => {

@@ -5,6 +5,7 @@
   const CHARGEBACK_WINDOW = 10000;
   const INVOICE_PAGE_ROWS = 15;
   const DISPUTE_PAGE_SIZE = 100;
+  const PO_PAGE_SIZE = 1000;
 
   // chunkDays: longest range (inclusive days) one request may cover.
   const REPORTS = {
@@ -43,6 +44,12 @@
       menu: 'Reports › Operational Performance › Chargebacks List',
       dateField: 'issue date (source creation date)',
       chunkDays: 31,
+    },
+    'purchase-orders': {
+      label: 'Purchase Orders',
+      menu: 'Orders › Purchase Orders › Manage POs (All)',
+      dateField: 'order date (your time zone)',
+      chunkDays: 0,
     },
   };
 
@@ -214,13 +221,20 @@
 
   const DISPUTES_TOKEN = { url: '/disputes/manage-disputes', name: 'anti-csrftoken-a2z' };
 
-  function disputesRequest(piece, pageNumber, token) {
+  const DISPUTE_LIST_PATH = '/disputes/api/listDisputes';
+  const DISPUTE_SCOPE_KEY = /market|vendor|group|org|scope|account/i;
+
+  // `scope` ({ fields, headers }) picks the marketplace and vendor group when
+  // the signed-in marketplace has no default one (e.g. Canada).
+  function disputesRequest(piece, pageNumber, token, scope) {
+    const { fields = {}, headers = {} } = scope || {};
     return {
       method: 'POST',
-      url: '/disputes/api/listDisputes',
+      url: DISPUTE_LIST_PATH,
       parse: 'json',
-      headers: { 'anti-csrftoken-a2z': token },
+      headers: { ...headers, 'anti-csrftoken-a2z': token },
       json: {
+        ...fields,
         pageNumber,
         pageSize: DISPUTE_PAGE_SIZE,
         searchCriterion: 'DISPUTE_CREATION_DATE_RANGE',
@@ -247,6 +261,89 @@
         queryFilter: { infractionTypes: types, infractionSubtypes: [], attributeFilters: [], includeLegacyPrepSioc: true },
       },
     };
+  }
+
+  // Manage POs filters on the browser's local days, not UTC ones.
+  function localDayStartMs(iso) {
+    const [y, m, d] = iso.split('-').map(Number);
+    return new Date(y, m - 1, d).getTime();
+  }
+  function localDayEndMs(iso) {
+    const [y, m, d] = iso.split('-').map(Number);
+    return new Date(y, m - 1, d + 1).getTime() - 1;
+  }
+
+  // The All sub-tab's search; the server rejects fields it doesn't know.
+  function purchaseOrdersRequest(piece, lastEvaluatedKey) {
+    const json = {
+      getTotalNumOfResults: true,
+      pageSize: PO_PAGE_SIZE,
+      sortOrder: 'DESC',
+      vcpoHeaderSortField: 'OrderDateUTC',
+      vcpoHeaderSearchCriteria: {
+        cancellationDeadlineFrom: null,
+        cancellationDeadlineTo: null,
+        consolidationIdList: [],
+        fcIds: [],
+        handoffWindowStartFrom: null,
+        handoffWindowStartTo: null,
+        handoffWindowEndFrom: null,
+        handoffWindowEndTo: null,
+        orderDateFrom: localDayStartMs(piece.start),
+        orderDateTo: localDayEndMs(piece.end),
+        orderIds: [],
+        vendorList: [],
+        vendorFacingStatus: [],
+      },
+      vcpoItemSearchCriteria: { externalIdList: [], fnskuList: [], vendorSkuList: [], merchantSkuList: [], itemOpen: null },
+      fetchCancellationData: false,
+      fetchCompleteItemData: false,
+      fetchPriorityData: true,
+      needsAttentionReasons: [],
+    };
+    if (lastEvaluatedKey) json.lastEvaluatedKey = lastEvaluatedKey;
+    return { method: 'POST', url: '/po-api/vendor/members/po-mgmt/search/search-po-headers', parse: 'json', json };
+  }
+
+  // Epoch ms -> the local calendar day as UTC midnight, so Excel shows the day the grid shows.
+  function localDay(ms) {
+    if (typeof ms !== 'number' || !Number.isFinite(ms)) return null;
+    const d = new Date(ms);
+    return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  }
+
+  const PO_CODE_LABELS = {
+    po_app_cancellation_state_not_cancelled: 'Not cancelled',
+    po_app_cancellation_state_partially: 'Partially cancelled',
+    po_app_cancellation_state_fully: 'Fully cancelled',
+  };
+
+  // "po_app_vendor_facing_status_confirmed" -> "Confirmed", "po_app_freight_collect" -> "Collect".
+  function poLabel(code) {
+    if (!code) return '';
+    if (PO_CODE_LABELS[code]) return PO_CODE_LABELS[code];
+    const words = String(code)
+      .replace(/^po_app_(?:vendor_facing_status|condition|freight|cancellation_state)_/, '')
+      .replace(/_/g, ' ')
+      .trim();
+    return words.charAt(0).toUpperCase() + words.slice(1).toLowerCase();
+  }
+
+  const stage = (r, name) => (r && r[name]) || {};
+  const count = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+
+  // Matches the grid: cases net of received and cancelled, units net of received only.
+  function remainingCases(r) {
+    return Math.max(0, count(stage(r, 'accepted').quantity) - count(stage(r, 'received').quantity) - count(stage(r, 'cancelled').quantity));
+  }
+  function remainingUnits(r) {
+    return Math.max(0, count(stage(r, 'accepted').inventoryQty) - count(stage(r, 'received').inventoryQty));
+  }
+
+  function addressText(a) {
+    if (!a || typeof a !== 'object') return '';
+    const cityLine = [a.city, [a.stateOrRegion, a.zipCode].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+    return [a.addressName, a.addressLine1, a.addressLine2, cityLine, a.districtOrCountry].filter(Boolean).join(', ');
   }
 
   // Epoch seconds or ms, "YYYY-MM-DD[...]", "M/D/YYYY" or [y, m, d] -> epoch ms (UTC).
@@ -407,6 +504,41 @@
         return [...keys].sort().map((k) => [attributeHeader(k), 'text', (r) => (r.attributes || {})[k]]);
       },
     },
+    'purchase-orders': {
+      key: (r) => r.poId || r.id,
+      columns: [
+        ['PO', 'text', (r) => r.poId || r.id],
+        ['Status', 'text', (r) => poLabel(r.vendorStatus)],
+        ['Vendor code', 'text', (r) => r.vendor],
+        ['PO items', 'int', (r) => r.totalQuantity],
+        ['Order date', 'date', (r) => localDay(r.orderDate)],
+        ['Ship to location', 'text', (r) => r.shipLocation],
+        ['SAN', 'text', (r) => r.fcSanCode],
+        ['Freight terms', 'text', (r) => poLabel(r.freightTerms)],
+        ['Window start', 'date', (r) => localDay(r.handOffStart)],
+        ['Window end', 'date', (r) => localDay(r.handOffEnd)],
+        ['Requested quantity (cases)', 'int', (r) => stage(r, 'submitted').quantity],
+        ['Requested quantity (units)', 'int', (r) => stage(r, 'submitted').inventoryQty],
+        ['Accepted quantity (cases)', 'int', (r) => stage(r, 'accepted').quantity],
+        ['Accepted quantity (units)', 'int', (r) => stage(r, 'accepted').inventoryQty],
+        ['ASN quantity (units)', 'int', (r) => stage(r, 'asn').inventoryQty],
+        ['Received quantity (cases)', 'int', (r) => stage(r, 'received').quantity],
+        ['Received quantity (units)', 'int', (r) => stage(r, 'received').inventoryQty],
+        ['Cancelled quantity (cases)', 'int', (r) => stage(r, 'cancelled').quantity],
+        ['Cancelled quantity (units)', 'int', (r) => stage(r, 'cancelled').inventoryQty],
+        ['Remaining quantity (cases)', 'int', remainingCases],
+        ['Remaining quantity (units)', 'int', remainingUnits],
+        ['Currency', 'text', (r) => r.foreignCurrencyCode],
+        ['Total requested cost', 'money', (r) => stage(r, 'submitted').totalCost],
+        ['Total accepted cost', 'money', (r) => stage(r, 'accepted').totalCost],
+        ['Total received cost', 'money', (r) => stage(r, 'received').totalCost],
+        ['Total cancelled cost', 'money', (r) => stage(r, 'cancelled').totalCost],
+        ['Cancellation deadline', 'date', (r) => localDay(r.cancellationDeadline)],
+        ['Cancellation status', 'text', (r) => poLabel(r.cancellationState)],
+        ['Purchasing entity', 'text', (r) => r.purchasingEntity],
+        ['Ship-to address', 'text', (r) => addressText(r.shippingAddress)],
+      ],
+    },
   };
 
   function cell(record, name) {
@@ -555,11 +687,69 @@
 
   const DISPUTE_CONTEXT_REQUEST = { url: '/disputes/api/getVendorContext', parse: 'json' };
 
+  // The group flagged `default`, else the first one.
+  const pickGroup = (list) => (list.find((g) => g && g.default) || list[0]).vendorGroupId;
+
   function vendorGroupFor(context, marketplace) {
     const groups = (context && context.vendorContextDataMap) || context || {};
     const byMarket = groups.marketscopeToVendorGroups || {};
     const list = byMarket[marketplace] || Object.values(byMarket)[0] || [];
-    return list.length ? list[0].vendorGroupId : null;
+    return list.length ? pickGroup(list) : null;
+  }
+
+  // The marketplace and vendor-group fields and the headers the Disputes page
+  // sent with its own last listDisputes call (an api-hook.js snapshot).
+  function pageDisputeScope(snapshot) {
+    const scope = { fields: {}, headers: {} };
+    if (!snapshot) return scope;
+    for (const [name, value] of Object.entries(snapshot.headers || {})) {
+      if (!/csrf/i.test(name)) scope.headers[name] = value;
+    }
+    let body = null;
+    try {
+      body = JSON.parse((snapshot.bodies || {})[DISPUTE_LIST_PATH] || 'null');
+    } catch {
+      body = null;
+    }
+    if (body && typeof body === 'object' && !Array.isArray(body)) {
+      for (const [key, value] of Object.entries(body)) {
+        if (DISPUTE_SCOPE_KEY.test(key) && value !== null && value !== undefined && value !== '') scope.fields[key] = value;
+      }
+    }
+    return scope;
+  }
+
+  const MARKET_BY_HOST = {
+    'amazon.com': 'US',
+    'amazon.ca': 'CA',
+    'amazon.com.mx': 'MX',
+    'amazon.com.br': 'BR',
+    'amazon.co.uk': 'UK',
+    'amazon.de': 'DE',
+    'amazon.fr': 'FR',
+    'amazon.it': 'IT',
+    'amazon.es': 'ES',
+    'amazon.nl': 'NL',
+    'amazon.co.jp': 'JP',
+    'amazon.com.au': 'AU',
+    'amazon.in': 'IN',
+  };
+
+  function marketForOrigin(origin) {
+    try {
+      return MARKET_BY_HOST[new URL(origin).hostname.replace(/^vendorcentral\./, '')] || '';
+    } catch {
+      return '';
+    }
+  }
+
+  // { marketplace, vendorGroupId } from getVendorContext: `preferred` if it has
+  // a vendor group, else the first marketplace that has one; null if none does.
+  function disputeScopeFromContext(context, preferred) {
+    const groups = ((context && context.vendorContextDataMap) || context || {}).marketscopeToVendorGroups || {};
+    const markets = Object.keys(groups).filter((m) => Array.isArray(groups[m]) && groups[m].length);
+    const marketplace = markets.includes(preferred) ? preferred : markets[0];
+    return marketplace ? { marketplace, vendorGroupId: pickGroup(groups[marketplace]) } : null;
   }
 
   function disputeBody(row, vendorGroupId) {
@@ -772,6 +962,7 @@
     CHARGEBACK_PAGE_SIZE,
     CHARGEBACK_WINDOW,
     INVOICE_PAGE_ROWS,
+    PO_PAGE_SIZE,
     REMITTANCE_FORM,
     DISPUTES_TOKEN,
     parseDate,
@@ -785,6 +976,8 @@
     remittanceRequest,
     disputesRequest,
     chargebacksRequest,
+    purchaseOrdersRequest,
+    poLabel,
     toMs,
     parseMoney,
     rowKey,
@@ -802,6 +995,9 @@
     remittanceItemRequest,
     DISPUTE_CONTEXT_REQUEST,
     vendorGroupFor,
+    pageDisputeScope,
+    marketForOrigin,
+    disputeScopeFromContext,
     disputeDetailRequest,
     disputeDocumentsRequest,
     disputeAttachmentRequest,
