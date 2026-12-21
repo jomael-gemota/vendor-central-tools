@@ -1699,6 +1699,33 @@ const REPORT_COLLECTORS = {
       await ctx.step(`${range(piece)}: ${total} chargeback(s)`);
     }
   },
+
+  async 'purchase-orders'(ctx) {
+    const { purchaseOrdersRequest, PO_PAGE_SIZE } = globalThis.VcaeReports;
+    const piece = { start: ctx.start, end: ctx.end };
+    let cursor = null;
+    let found = 0;
+    let pages = 1;
+    const seen = new Set();
+    ctx.plan(1);
+    for (let page = 1; page <= MAX_REPORT_PAGES; page++) {
+      const data = (await ctx.request(purchaseOrdersRequest(piece, cursor), `Purchase orders page ${page}`)) || {};
+      const list = data.payload || [];
+      found += list.length;
+      const added = ctx.add(list);
+      const total = Number(data.totalRecords);
+      if (page === 1 && !data.done && Number.isFinite(total) && total > list.length) {
+        pages = Math.ceil(total / PO_PAGE_SIZE);
+        ctx.plan(pages - 1);
+        await logRun(`About ${total} purchase order(s) to read, ${PO_PAGE_SIZE} per page.`);
+      }
+      await ctx.step(`Read ${found} purchase order(s)…`);
+      cursor = data.lastEvaluatedKey;
+      if (data.done || !cursor || !list.length || !added || seen.has(String(cursor))) break;
+      seen.add(String(cursor));
+      if (page >= pages) ctx.plan(1);
+    }
+  },
 };
 
 // Runs in each frame's main world: what api-hook.js saw the Disputes page send.
