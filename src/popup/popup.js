@@ -23,6 +23,7 @@ const REPORT_PAGES = [
   ['remittance', /\/hz\/vendor\/members\/remittance/i],
   ['disputes', /\/disputes\//i],
   ['chargebacks', /\/scc\/chargebacks|\/kt\/vendor\/members\/(iframe\/)?performance/i],
+  ['purchase-orders', /\/po\/vendor\/members\/po-mgmt/i],
 ];
 
 const state = {
