@@ -461,6 +461,7 @@ function showView(view) {
 }
 
 async function init() {
+  $('app-version').textContent = `v${chrome.runtime.getManifest().version}`;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   state.tab = tab;
   state.onVendorCentral = /^https:\/\/vendorcentral\.amazon\./i.test(tab?.url || '');
