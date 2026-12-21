@@ -132,7 +132,7 @@ own Download Manager drawer closed during a run, since it polls the same list.
 While a run is going, its progress shows only under its own tab in the popup (**Inventory
 CSVs**, **Agreement PDFs** or **Excel reports**). Only one run can go at a time.
 
-## Excel reports (payments and chargebacks)
+## Excel reports (payments, purchase orders and chargebacks)
 
 A third function exports one Excel file (`.xlsx`) per page and date range:
 
@@ -144,6 +144,7 @@ A third function exports one Excel file (`.xlsx`) per page and date range:
 | Payments › Remittance › Remittance payments | payment date | 90-day pieces |
 | Payments › Dispute Management › Manage Disputes | dispute creation date | one search |
 | Reports › Operational Performance › Chargebacks List | issue date (source creation date) | 31-day pieces, halved again where a piece has 10,000+ chargebacks |
+| Orders › Purchase Orders › Manage POs (All sub-tab, every status) | order date, in your computer's time zone | one search, 1,000 POs per page |
 
 1. Sign in to Vendor Central and stay on any Vendor Central tab (it doesn't have to be the
    page you're exporting).
@@ -159,13 +160,15 @@ through table pages), splitting long ranges into the pieces Vendor Central accep
 saved to Downloads as, for example, `VendorCentral Chargebacks 2026-09-04 to 2026-12-02.xlsx`.
 It has the data sheet, with a frozen header row, filters, real dates and numbers, and newest rows
 first, plus an **About** sheet with the page, range and row count. Dates are in UTC, as Vendor
-Central shows them. Chargebacks get an extra `Attr: …` column for every issue-type-specific
-detail. If a run fails partway through, what was read so far is still saved, and the About
+Central shows them, except on Purchase Orders, where that page filters and shows days in your
+computer's time zone and the export does the same. Chargebacks get an extra `Attr: …` column
+for every issue-type-specific detail. Purchase Orders has the All grid's columns, with quantities split into cases and
+units and costs as numbers, plus cancellation status, purchasing entity and ship-to address. If a run fails partway through, what was read so far is still saved, and the About
 sheet says the file is incomplete.
 
 ### Each item's own file
 
-On every page except Chargebacks, **Also export each item** (on by default) also downloads
+On every page except Chargebacks and Purchase Orders, **Also export each item** (on by default) also downloads
 each row's own file, the same one its row action gives you on Vendor Central. Everything goes
 into one ZIP per export, for example `VendorCentral Disputes 2026-12-01 to 2026-12-02.zip`:
 
@@ -188,7 +191,7 @@ Items are fetched one at a time with the same pacing as the list, so large range
 An item that keeps failing is listed in `items/_not exported.csv` with the error, and the run
 moves on; after 10 failures in a row it stops fetching items and saves what it has. Cancelling
 during the item phase still saves a ZIP with the items fetched so far. Untick the box (or pick
-Chargebacks) to get just the `.xlsx`, as before.
+Chargebacks or Purchase Orders) to get just the `.xlsx`, as before.
 
 ## How it works
 
