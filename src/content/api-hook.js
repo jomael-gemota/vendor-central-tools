@@ -9,7 +9,17 @@
   const RETAIL_PREFIX = '/api/retail-analytics/';
   const PREFIXES = [RETAIL_PREFIX, '/disputes/api/'];
   const NOT_REPLAYED = /^(content-type|content-length|accept)$/i;
+  // Only these pages make the recorded calls. Elsewhere fetch is left untouched,
+  // because Chrome lists any page fetch that fails unhandled as this extension's error.
+  const HOOKED_PAGES = /^\/(retail-analytics|disputes)(\/|$)/i;
   const stores = Object.fromEntries(PREFIXES.map((prefix) => [prefix, { headers: {}, bodies: {} }]));
+  const hooked = (() => {
+    try {
+      return HOOKED_PAGES.test(w.location.pathname);
+    } catch {
+      return false;
+    }
+  })();
 
   // { prefix, path } for a same-origin call to one of the recorded APIs.
   const apiPath = (url) => {
@@ -32,7 +42,7 @@
   };
 
   const nativeFetch = w.fetch;
-  if (typeof nativeFetch === 'function') {
+  if (hooked && typeof nativeFetch === 'function') {
     w.fetch = function fetch(input, init) {
       try {
         const isRequest = typeof Request !== 'undefined' && input instanceof Request;
@@ -45,11 +55,15 @@
       } catch {
         // Never break the page's own request.
       }
-      return nativeFetch.apply(this, arguments);
+      const call = nativeFetch.apply(this, arguments);
+      // Chrome blames this wrapper for a failed request the page never awaits;
+      // the page still gets the same rejection.
+      if (call && typeof call.catch === 'function') call.catch(() => {});
+      return call;
     };
   }
 
-  const XHR = w.XMLHttpRequest && w.XMLHttpRequest.prototype;
+  const XHR = hooked && w.XMLHttpRequest && w.XMLHttpRequest.prototype;
   if (XHR) {
     const pending = new WeakMap();
     const { open, setRequestHeader, send } = XHR;
